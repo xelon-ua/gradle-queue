@@ -1,5 +1,8 @@
 """Ending: waiting, cancelling, crashes, time limits, leftovers."""
 
+import contextlib
+import glob
+
 from .harness import *
 
 
@@ -131,7 +134,13 @@ class EndTest(QueueCase):
 
     def sleeping(self, seconds):
         """Is there a `sleep` with this very argument?"""
-        return subprocess.run(["pgrep", "-f", f"^sleep {seconds}$"], stdout=subprocess.DEVNULL).returncode == 0
+        if sys.platform == "darwin":
+            return subprocess.run(["pgrep", "-f", f"^sleep {seconds}$"], stdout=subprocess.DEVNULL).returncode == 0
+        for path in glob.glob("/proc/[0-9]*/cmdline"):
+            with contextlib.suppress(OSError), open(path) as f:
+                if f.read() == f"sleep\0{seconds}\0":
+                    return True
+        return False
 
     def test_a_script_of_system_programs_can_be_cancelled(self):
         a = self.project("a")
