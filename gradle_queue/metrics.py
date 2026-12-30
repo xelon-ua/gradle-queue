@@ -27,7 +27,9 @@ class Reading(NamedTuple):
 
 def clock() -> float:
     """Seconds since boot that the computer was awake. The same for every process."""
-    return time.clock_gettime(time.CLOCK_UPTIME_RAW if MACOS else time.CLOCK_MONOTONIC)
+    if sys.platform == "darwin":
+        return time.clock_gettime(time.CLOCK_UPTIME_RAW)
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
 
 
 class Readings:

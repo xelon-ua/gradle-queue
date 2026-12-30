@@ -32,9 +32,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python }}
-      - run: make test
+      # Not setup-python: it has no 3.9 for current Ubuntu.
+      - uses: astral-sh/setup-uv@v7
+      - run: uv python install ${{ matrix.python }}
+      - run: make test PYTHON="$(uv python find --managed-python ${{ matrix.python }})"
         env:
           TEST_JOBS: "4"
