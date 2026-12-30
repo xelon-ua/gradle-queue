@@ -80,6 +80,11 @@ Pausing sends `SIGSTOP` to every process of the build. The CPU is freed at once.
 stops growing, and the system may compress it. A test that measures wall-clock time can fail after a
 pause.
 
+A paused build wakes up for a tenth of a second every two seconds. Gradle keeps the locks of its shared
+caches (`~/.gradle/caches`) until another build asks for them over UDP, and that build fails after a
+minute without an answer ("Timeout waiting to lock journal cache"). A build that is simply stopped takes
+the others down with it; this was seen with Gradle 9.9. The short moments are enough to hand a lock over.
+
 ### Budget
 
 The budget is the number of builds that may run side by side. It starts at `budget_initial` (2), stays

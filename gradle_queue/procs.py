@@ -6,6 +6,7 @@ it descends from such a process, or when it shares a process group with one. The
 not enough: macOS hides that of system programs, and a task may start a program with an empty one.
 """
 
+import contextlib
 import ctypes
 import os
 import signal
@@ -101,10 +102,8 @@ def members(token: str, known: Iterable[Proc], keep: Iterable[str]) -> List[Proc
 
 def send(processes: Iterable[Proc], sig: int) -> None:
     for p in processes:
-        try:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(p.pid, sig)
-        except (ProcessLookupError, PermissionError):
-            pass
 
 
 def pause(token: str, known: Iterable[Proc], keep: Iterable[str]) -> List[Proc]:

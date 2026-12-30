@@ -51,6 +51,17 @@ class StartTest(QueueCase):
         self.load(69)
         self.until_state(i, "succeeded")
 
+    def test_waiting_is_told_once_and_not_at_every_percent(self):
+        self.load(71)
+        c = self.client(self.project("a"), "./gradlew", "0")
+        for cpu in (75, 80, 85, 90):
+            time.sleep(0.8)
+            self.load(cpu)
+        self.load(5)
+        _, err = c.communicate(timeout=20)
+        self.assertEqual(err.count("the computer is busy"), 1, err)
+        self.assertIn("job 1 is running", err)
+
     def test_the_threshold_comes_from_the_configuration(self):
         self.configure(start_percent=50)
         self.load(60)

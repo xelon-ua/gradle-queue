@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -10,13 +11,15 @@ import sys
 import time
 from typing import Any, Dict, List, NoReturn, Optional
 
-from . import __version__, procs
+from . import __version__, install, procs
 from .config import Config, ConfigError
 from .decide import CANCELLED, FAILED, FINISHED, RUNNING, SUCCEEDED, Load, builds
-from .store import NoSuchJob, Record, Store, new_record, take_lock, view
+from .store import NoSuchJob, Record, Store, default_home, new_record, take_lock, view
 from .supervisor import GRACE_SECONDS, Supervisor
 
 USAGE, STILL_RUNNING, INTERRUPTED = 2, 75, 130
+
+_REMIND_SECONDS = 300
 
 HELP = """\
 One queue per computer for Gradle builds.
@@ -29,6 +32,7 @@ One queue per computer for Gradle builds.
   gradleq log JOB [-f]                   the output
   gradleq wait JOB [--timeout SECONDS]   exit with the job's code, or 75 when it still runs
   gradleq cancel JOB...                  a queued job or a running one, with all its processes
+  gradleq setup [--agents] [--check]     install the command, the guard and the agents' instructions
 
 One build runs per directory, a git worktree being a directory of its own. When the command that waits
 in `run` is killed, its job is cancelled; use `submit` for a build that should outlive it.
@@ -39,7 +43,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return args.do(args)
-    except (ConfigError, NoSuchJob) as e:
+    except (ConfigError, NoSuchJob, install.SetupError) as e:
         return _error(str(e))
     except KeyboardInterrupt:
         return INTERRUPTED
@@ -85,6 +89,12 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=float, metavar="SECONDS")
     p = command("cancel", _cancel, "end a job and all its processes")
     p.add_argument("jobs", nargs="+", type=int, metavar="job")
+    p = command("setup", _setup, "install for this user, or --remove")
+    p.add_argument("--agents", action="store_true", help="also tell the agents that are installed: a block in "
+                                                         "~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/GEMINI.md")
+    p.add_argument("--bin-dir", default="~/.local/bin", metavar="DIR", help="where the command goes (default: ~/.local/bin)")
+    p.add_argument("--check", action="store_true", help="only tell what would change")
+    p.add_argument("--remove", action="store_true", help="take everything back; jobs and settings stay")
     p = sub.add_parser("_supervise")
     p.set_defaults(do=_supervise)
     p.add_argument("job", type=int)
@@ -239,10 +249,12 @@ def follow(store: Store, id: int, tell: bool) -> Record:
             if record["state"] in FINISHED:
                 return record
             now = time.monotonic()
-            # Repeated once a minute, for a reader who takes silence for a hang.
-            if tell and record["waiting"] and (record["waiting"] != said or now - said_at > 60):
-                said, said_at = record["waiting"], now
-                _say(f"job {id}: {said}")
+            # The reader is an agent that pays for every line: a new percentage is no news. A line now and
+            # then tells that this is not a hang.
+            reason = re.sub(r"\d+", "", record["waiting"])
+            if tell and reason and (reason != said or now - said_at > _REMIND_SECONDS):
+                said, said_at = reason, now
+                _say(f"job {id}: {record['waiting']}")
             elif tell and said and not record["waiting"]:
                 _say(f"job {id} is running")
                 said = ""
@@ -310,6 +322,18 @@ def cancel(store: Store, ids: List[int]) -> List[int]:
     return ids
 
 
+# Installing
+
+def _setup(args: argparse.Namespace) -> int:
+    # Taking the guard back must work with a broken configuration too.
+    config = Config.defaults(1, 1) if args.remove else Config.load(os.path.join(default_home(), "config.json"))
+    lines = install.setup(config, args.agents, args.remove, args.check, args.bin_dir)
+    print("\n".join(lines) if lines else "up to date")
+    if not args.remove and not install.on_path(args.bin_dir):
+        _say(f"{args.bin_dir} is not on PATH: add it, or agents will not find gradleq")
+    return 0
+
+
 # Status
 
 def _public(record: Record) -> Dict[str, Any]:
@@ -362,7 +386,8 @@ def _print_table(jobs: List[Record]) -> None:
     print(f"{'JOB':>5}  {'STATE':<9}  {'TIME':>7}  {'DIRECTORY':<44}  COMMAND")
     for r in jobs:
         state = "serving" if r["serving"] and r["state"] == RUNNING else r["state"]
-        print(f"{r['id']:>5}  {state:<9}  {_age(r):>7}  {_shorten(_home(r['dir']), 44):<44}  {_shorten(_line(r), 90, end=False)}")
+        where, what = _shorten(_home(r["dir"]), 44), _shorten(_line(r), 90, end=False)
+        print(f"{r['id']:>5}  {state:<9}  {_age(r):>7}  {where:<44}  {what}")
         note = r["waiting"] or (r["reason"] if r["state"] in (FAILED, CANCELLED) else "")
         if note:
             print(f"{'':>5}  {'':<9}  {'':>7}  {note}")

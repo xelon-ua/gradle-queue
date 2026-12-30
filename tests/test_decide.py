@@ -2,6 +2,8 @@ import unittest
 
 from gradle_queue.decide import Job, Limits, Load, next_action, why_waiting
 
+# ruff: noqa: B008
+
 LIMITS = Limits(start_percent=70, pause_percent=90, budget=2, settle_seconds=20)
 
 

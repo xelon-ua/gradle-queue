@@ -16,8 +16,21 @@ from typing import Dict, List, Optional
 from . import metrics, procs
 from .budget import Run
 from .config import Config, ConfigError
-from .decide import CANCELLED, FAILED, PAUSE, PAUSED, QUEUED, RESUME, RUNNING, START, SUCCEEDED, Load, builds, \
-    next_action, why_waiting
+from .decide import (
+    CANCELLED,
+    FAILED,
+    PAUSE,
+    PAUSED,
+    QUEUED,
+    RESUME,
+    RUNNING,
+    START,
+    SUCCEEDED,
+    Load,
+    builds,
+    next_action,
+    why_waiting,
+)
 from .store import Store, is_locked, view, write_json
 
 GRACE_SECONDS = 10
@@ -25,6 +38,10 @@ GRACE_SECONDS = 10
 NOT_FOUND = 127
 
 _POLL = 0.2
+# Gradle keeps the locks of its shared caches until another build asks for them, and that build gives up
+# after a minute without an answer. So a paused build wakes up this often for this long: enough to hand
+# over a lock, and about 5% of the CPU it had.
+_WAKE_EVERY, _WAKE_SECONDS = 2.0, 0.1
 _LOOK_EVERY = 5  # ticks between two looks at the processes of the build
 
 # Options of Gradle that take their value from the next argument.
@@ -172,19 +189,25 @@ class Supervisor:
         if limit is None:
             limit = None if self.job["service"] else self.config.job_minutes
         task = task_name(self.job["command"])
-        ticks, last = 0, metrics.clock()
+        ticks, last, woke = 0, metrics.clock(), 0.0
         while self.child.poll() is None and not self._asked_to_stop():
-            if ticks % _LOOK_EVERY == 0:
+            if ticks % _LOOK_EVERY == 0 and self.job["state"] == RUNNING:
                 self._look()
             verb = self._decide()
             if verb == PAUSE:
-                self._remember(procs.pause(self.token, self.known, self.config.keep_processes))
+                self._pause()
+                woke = last
             elif verb == RESUME:
                 self._remember(procs.resume(self.token, self.known, self.config.keep_processes))
             if self.job["service"] and not self.job["serving"] and self._task_started(task):
                 self._save(serving=True)
             self._sleep(self.tick)
             ticks, now = ticks + 1, metrics.clock()
+            if self.job["state"] == PAUSED and now - woke >= _WAKE_EVERY:
+                procs.send(self.known, signal.SIGCONT)
+                time.sleep(_WAKE_SECONDS)
+                self._pause()
+                woke = now
             if self.job["state"] == RUNNING:
                 self.ran += now - last
             last = now
@@ -200,6 +223,9 @@ class Supervisor:
             self._finish(FAILED, f"ended by signal {-code}", 128 - code)
         else:
             self._finish(FAILED, f"exit code {code}", code)
+
+    def _pause(self) -> None:
+        self._remember(procs.pause(self.token, self.known, self.config.keep_processes))
 
     def _look(self) -> None:
         self._remember(procs.members(self.token, self.known, self.config.keep_processes))

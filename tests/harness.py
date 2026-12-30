@@ -81,7 +81,7 @@ class QueueCase(unittest.TestCase):
 
     def gradleq(self, *args, cwd=None, check=False, **env):
         r = subprocess.run([sys.executable, GRADLEQ, *args], cwd=cwd or self.tmp, env=self.env(**env),
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=60)
         if check and r.returncode != 0:
             self.fail(f"gradleq {args}: {r.returncode}\n{r.stdout}{r.stderr}")
         return r

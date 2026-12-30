@@ -1,5 +1,7 @@
 """Overload: pausing, resuming, and the budget that follows from it."""
 
+import socket
+
 from .harness import *
 
 
@@ -13,7 +15,7 @@ class PauseTest(QueueCase):
         a, b = self.two_running()
         self.load(97)
         self.until_state(b, "paused")
-        self.assertTrue(all(p.stopped for p in self.living(b)) and self.living(b))
+        self.until(lambda: self.living(b) and all(p.stopped for p in self.living(b)), "its processes to be stopped")
         self.assertEqual(self.state(a), "running")
         c = self.submit(self.project("c"), "./gradlew", "0")
         self.load(20)
@@ -22,6 +24,29 @@ class PauseTest(QueueCase):
         for i in (a, b, c):
             self.until_state(i, "succeeded")
         self.assertEqual(self.job(b)["pauses"], 1)
+
+    def test_a_paused_build_still_answers_other_builds(self):
+        # Gradle keeps the locks of its shared caches until another build asks for them over UDP. A build
+        # that never answered would make the other one fail after a minute.
+        code = ("import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('127.0.0.1', 0))\n"
+                "print('port', s.getsockname()[1], flush=True)\n"
+                "while True: m, a = s.recvfrom(9); s.sendto(m, a)")
+        self.submit(self.project("a"), "./gradlew", "60")
+        b = self.submit(self.project("b"), sys.executable, "-c", code)
+        self.until(lambda: "port" in self.gradleq("log", str(b)).stdout, "the port")
+        port = int(self.gradleq("log", str(b)).stdout.split("port ")[1])
+        self.load(97)
+        self.until_state(b, "paused")
+        self.until(lambda: all(p.stopped for p in self.living(b)), "its processes to be stopped")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(8)
+            for _ in range(3):
+                s.sendto(b"ping", ("127.0.0.1", port))
+                self.assertEqual(s.recvfrom(9)[0], b"ping")
+        self.assertEqual(self.state(b), "paused")
+        # It is still a pause: asleep nearly all the time.
+        asleep = [all(p.stopped for p in self.living(b)) for _ in range(20)]
+        self.assertGreater(sum(asleep), 14, asleep)
 
     def test_a_lone_build_is_never_paused(self):
         i = self.submit(self.project("a"), "./gradlew", "4")

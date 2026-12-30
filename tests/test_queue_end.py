@@ -117,7 +117,8 @@ class EndTest(QueueCase):
         self.assertIn("the computer is busy", out)
 
     def test_mistakes(self):
-        for args in (["status", "77"], ["log", "77"], ["wait", "77"], ["run"], ["submit", "--"], ["run", "-C", "/none", "--", "x"]):
+        for args in (["status", "77"], ["log", "77"], ["wait", "77"], ["run"], ["submit", "--"],
+                     ["run", "-C", "/none", "--", "x"]):
             with self.subTest(args=args):
                 r = self.gradleq(*args)
                 self.assertEqual(r.returncode, 2, r.stderr)

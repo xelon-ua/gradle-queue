@@ -1,3 +1,4 @@
+import contextlib
 import os
 import signal
 import subprocess
@@ -19,10 +20,8 @@ class ProcsTest(unittest.TestCase):
 
     def tearDown(self):
         for p in self.started:
-            try:
+            with contextlib.suppress(ProcessLookupError, PermissionError):  # macOS: EPERM for a zombie
                 os.killpg(p.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):  # macOS: EPERM for a zombie
-                pass
             p.wait()
 
     def spawn(self, code, *args, token=True, **kw):

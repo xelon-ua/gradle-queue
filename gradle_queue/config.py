@@ -67,7 +67,7 @@ class Config(NamedTuple):
         except FileNotFoundError:
             return config
         except ValueError as e:
-            raise ConfigError(f"{path} is not valid JSON: {e}")
+            raise ConfigError(f"{path} is not valid JSON: {e}") from None
         if not isinstance(data, dict):
             raise ConfigError(f"{path} must hold a JSON object")
         for key, value in data.items():

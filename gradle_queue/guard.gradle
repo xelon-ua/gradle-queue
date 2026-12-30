@@ -1,0 +1,23 @@
+// Managed by gradle-queue: written by `gradleq setup`, removed by `gradleq setup --remove`.
+//
+// Stops a build that an agent started past the queue. Builds from an IDE or a terminal are not touched.
+
+def agentVariables = @AGENT_ENV@
+
+if (System.getenv('GRADLE_QUEUE') != '1' && agentVariables.any { System.getenv(it) }) {
+    def tasks = gradle.startParameter.taskNames.join(' ') ?: '<tasks>'
+    throw new GradleException("""Gradle builds of agents go through the queue of this computer. Run instead:
+
+    gradleq run -- ./gradlew ${tasks}
+
+A script that calls Gradle is queued the same way: gradleq run -- <script>
+A server or hot reload: gradleq submit --service -- ./gradlew <task>
+More: gradleq --help
+""")
+}
+
+// A Kotlin daemon per directory: a shared one would be paused or stopped together with somebody else's build.
+def kotlinDaemonDir = System.getenv('GRADLE_QUEUE_KOTLIN_DIR')
+if (kotlinDaemonDir) {
+    System.setProperty('kotlin.daemon.options', "runFilesPath=${kotlinDaemonDir}")
+}
