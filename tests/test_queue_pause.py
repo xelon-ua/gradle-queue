@@ -45,8 +45,11 @@ class PauseTest(QueueCase):
                 self.assertEqual(s.recvfrom(9)[0], b"ping")
         self.assertEqual(self.state(b), "paused")
         # It is still a pause: asleep nearly all the time.
-        asleep = [all(p.stopped for p in self.living(b)) for _ in range(20)]
-        self.assertGreater(sum(asleep), 14, asleep)
+        asleep = 0
+        for _ in range(20):
+            asleep += all(p.stopped for p in self.living(b))
+            time.sleep(0.13)
+        self.assertGreater(asleep, 14)
 
     def test_a_lone_build_is_never_paused(self):
         i = self.submit(self.project("a"), "./gradlew", "4")

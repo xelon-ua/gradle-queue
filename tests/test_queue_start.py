@@ -53,7 +53,7 @@ class StartTest(QueueCase):
 
     def test_waiting_is_told_once_and_not_at_every_percent(self):
         self.load(71)
-        c = self.client(self.project("a"), "./gradlew", "0")
+        c = self.client(self.project("a"), "./gradlew", "2")
         for cpu in (75, 80, 85, 90):
             time.sleep(0.8)
             self.load(cpu)

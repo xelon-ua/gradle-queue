@@ -261,7 +261,7 @@ def follow(store: Store, id: int, tell: bool) -> Record:
             if now - reaped > 3:
                 reaped = now
                 _reap(store)
-            time.sleep(0.2)
+            time.sleep(0.5)
 
 
 def _reap(store: Store) -> None:

@@ -104,7 +104,9 @@ class QueueCase(unittest.TestCase):
         return json.loads(self.gradleq("status", "--json", check=True).stdout)["jobs"]
 
     def state(self, id):
-        return self.job(id)["state"]
+        """None while a `gradleq run` in the background has not made its job yet."""
+        r = self.gradleq("status", str(id), "--json")
+        return json.loads(r.stdout)["state"] if r.returncode == 0 else None
 
     def events(self):
         try:
