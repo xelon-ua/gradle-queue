@@ -110,3 +110,44 @@ class SetupTest(unittest.TestCase):
         self.write(self.path(".gradle-queue/config.json"), '{"agent_env": ["MY_AGENT"]}')
         self.setup_()
         self.assertIn("['MY_AGENT']", self.read(self.guard))
+
+    def bytes(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def raw(self, text):
+        os.makedirs(os.path.dirname(self.claude), exist_ok=True)
+        with open(self.claude, "wb") as f:
+            f.write(text)
+
+    def test_a_block_without_its_end_is_not_touched(self):
+        self.raw(b"mine\n\n<!-- gradle-queue:begin -->\nold\n\nalso mine\n")
+        before = self.bytes(self.claude)
+        for _ in range(2):
+            self.assertIn("gradle-queue:end", self.setup_("--agents", code=2))
+        self.assertEqual(self.bytes(self.claude), before)
+        self.setup_()
+        self.assertIn("CLAUDE.md", self.setup_("--remove"))
+        self.assertEqual(self.bytes(self.claude), before)
+        self.assertFalse(os.path.exists(self.guard))
+
+    def test_line_ends_and_odd_bytes_stay_as_they_are(self):
+        for text in (b"# Mine\r\n\r\nkeep me\r\n", b"caf\xe9\n"):
+            with self.subTest(text=text):
+                self.raw(text)
+                self.setup_("--agents")
+                new = self.bytes(self.claude)
+                self.assertTrue(new.startswith(text))
+                self.assertEqual(new.count(b"\r\n"), new.count(b"\n") if b"\r" in text else 0)
+                self.assertIn("up to date", self.setup_("--agents"))
+                self.setup_("--remove")
+                self.assertEqual(self.bytes(self.claude), text)
+
+    def test_a_link_to_an_empty_file_survives(self):
+        self.write(self.path("dotfiles/claude.md"), "")
+        os.mkdir(self.path(".claude"))
+        os.symlink(self.path("dotfiles/claude.md"), self.claude)
+        self.setup_("--agents")
+        self.setup_("--remove")
+        self.assertTrue(os.path.islink(self.claude))
+        self.assertEqual(self.read(self.path("dotfiles/claude.md")), "")

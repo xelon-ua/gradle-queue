@@ -51,10 +51,13 @@ class Readings:
     def window(self, now: float, since: float, seconds: float) -> Optional[Load]:
         """The average of the last `seconds`, of less when `since` was less long ago."""
         items = [r for r in self.items if r.t >= since]
-        # Start at the last reading that makes the window long enough, else at the first one.
-        start = max((i for i, r in enumerate(items) if r.t <= now - seconds), default=0)
-        items = items[start:]
-        if len(items) < 2 or now - items[-1].t > STALE_SECONDS:
+        if not items or now - items[-1].t > STALE_SECONDS:
+            return None
+        # Start at the last reading that makes the window long enough, else at the first one. Counted from
+        # the newest reading, not from now: whoever uses a reading of somebody else would otherwise get a
+        # window that is always a little too short.
+        items = items[max((i for i, r in enumerate(items) if r.t <= items[-1].t - seconds), default=0):]
+        if len(items) < 2:
             return None
         first, last = items[0], items[-1]
         busy, idle = _delta(first.busy, last.busy), _delta(first.idle, last.idle)
@@ -64,7 +67,11 @@ class Readings:
 
 
 def _delta(a: float, b: float) -> float:
-    return b - a if b >= a else b - a + 2**32
+    """The growth of a counter. Those of macOS wrap at 32 bits; iowait of Linux may go back a little."""
+    if b >= a:
+        return b - a
+    wrapped = b - a + 2**32
+    return wrapped if wrapped < 2**31 else 0.0
 
 
 # macOS
@@ -128,15 +135,20 @@ def read() -> Reading:
 
 def boot_id() -> str:
     if MACOS:
-        return subprocess.run(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
-                              stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+        value, size = ctypes.create_string_buffer(64), ctypes.c_size_t(64)
+        if _libc.sysctlbyname(b"kern.bootsessionuuid", value, ctypes.byref(size), None, 0) != 0:
+            raise OSError("sysctl kern.bootsessionuuid failed")
+        return value.value.decode()
     with open("/proc/sys/kernel/random/boot_id") as f:
         return f.read().strip()
 
 
 def on_battery() -> bool:
     if MACOS:
-        out = subprocess.run(["/usr/bin/pmset", "-g", "batt"], stdout=subprocess.PIPE, text=True).stdout
+        try:
+            out = subprocess.run(["/usr/bin/pmset", "-g", "batt"], stdout=subprocess.PIPE, text=True).stdout
+        except OSError:  # no more processes: ask again later
+            return False
         return "'Battery Power'" in out
     base = "/sys/class/power_supply"
     states = []

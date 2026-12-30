@@ -85,6 +85,9 @@ caches (`~/.gradle/caches`) until another build asks for them over UDP, and that
 minute without an answer ("Timeout waiting to lock journal cache"). A build that is simply stopped takes
 the others down with it; this was seen with Gradle 9.9. The short moments are enough to hand a lock over.
 
+The same goes for the queue's own lock, because a build may call `gradleq`. So a build is stopped only by
+a supervisor that holds that lock: then nobody inside the build can be holding it.
+
 ### Budget
 
 The budget is the number of builds that may run side by side. It starts at `budget_initial` (2), stays
@@ -101,23 +104,39 @@ On battery at most `battery_max_running` (1) builds run, whatever the budget is.
 ### Processes of a build
 
 A Gradle build is a client, a build JVM, a Kotlin daemon, test workers and whatever the tasks start.
-They do not share a process group. A process belongs to a job when the job's token is in its
-environment, when it descends from such a process, or when it is in the process group of one. The set is
-written down while the job runs, so processes that lose their parent are still found.
+They do not share a process group. A process belongs to a job when it is the command of the job or in its
+process group, when the job's token is in its environment, when it descends from such a process, or when it
+shares a process group with one. The environment alone is not enough: macOS hides that of its own programs,
+a shell for one. The set is written down while the job runs, so processes that lose their parent are still
+found. The supervisor of a job that was submitted from inside another job belongs to neither.
 
 - Cancelling sends `SIGTERM`, waits 10 seconds, then sends `SIGKILL`.
 - When a build ends, whatever it left behind is stopped the same way.
 - `adb` is left alone: one adb server is shared by everything on the computer.
+- A full disk or a computer that cannot start another process does not end a build. Its supervisor says so
+  in `supervisor.log` and tries again a second later.
 
 Every queued build runs without the Gradle daemon, so its memory is given back when it ends, and with at
 most `workers_max` workers. Each directory has its own Kotlin daemon: a shared one would freeze or die
 together with somebody else's build.
 
+A build gets the environment `gradleq` was called with. `/usr/bin/python3` of macOS adds the paths of the
+macOS SDK to it (`SDKROOT`, `CPATH`, `LIBRARY_PATH`); they are taken out again, because a build for iOS would
+trip over them.
+
+### Jobs inside jobs
+
+A `gradleq run` inside a job is part of that job and starts at once: waiting for a turn would never end.
+When it builds in another directory, that directory has to be free first, and is taken until the command
+ends.
+
 ### Services
 
 `--service` is for tasks that never end by themselves: a server, hot reload, `--continuous`. A service
 waits for its turn like a build. When its task has started, it stops counting as a build: its directory
-is free again, it is not paused, and it has no time limit.
+is free again, it is not paused, and it has no time limit. Gradle's output tells when that is: the header of
+the last task on the command line, or that a continuous build waits for changes. A service that prints
+neither, because of `--quiet` for one, counts as started after 15 minutes.
 
 ### Crashes
 
@@ -153,5 +172,6 @@ state/active/<id>        one empty file per unfinished job
 state/jobs/<id>/         job.json, output.log, supervisor.log, procs.json, lock files
 ```
 
-The environment of a job may hold secrets. It is passed from process to process and never written down.
+The environment of a job may hold secrets. It is passed from process to process and never written down,
+but for `AGENTSROOM_AGENT_ID`, which `gradleq status` shows as the agent of the job.
 Finished jobs are removed after `keep_days` (7).

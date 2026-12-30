@@ -123,3 +123,40 @@ class ProcsTest(unittest.TestCase):
         p.stdout.close()
         procs.stop(self.token, (), (), grace=5)
         self.assertEqual(p.wait(timeout=5), 7)
+
+    def test_system_programs_are_found_through_the_group_of_the_command(self):
+        # macOS hides the environment of its own programs, a shell for one.
+        p = subprocess.Popen(["/bin/sh", "-c", "sleep 60 & exit 0"], start_new_session=True)
+        self.started.append(p)
+        p.wait()
+        found = procs.members(self.token, (), (), group=p.pid)
+        self.assertEqual([m.name for m in found], ["sleep"])
+        self.assertEqual(procs.stop(self.token, (), (), grace=2, group=p.pid), [])
+        self.assertNotIn(found[0].pid, procs.table())
+
+    def test_the_supervisor_of_another_job_is_not_part_of_this_one(self):
+        # `gradleq submit` inside a job: for a moment the new supervisor is a child of this job.
+        inner = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {SLEEP!r}]); time.sleep(60)"
+        code = ("import os, subprocess, sys, time\n"
+                "env = {**os.environ, 'GRADLE_QUEUE_SUPERVISOR': 'another'}\n"
+                "del env['GRADLE_QUEUE_JOB']\n"
+                f"p = subprocess.Popen([sys.executable, '-c', {inner!r}], env=env, start_new_session=True)\n"
+                "print(p.pid, flush=True); time.sleep(60)")
+        p = self.spawn(code, stdout=subprocess.PIPE)
+        self.addCleanup(p.stdout.close)
+        other = int(p.stdout.readline())
+        self.addCleanup(os.killpg, other, signal.SIGKILL)
+        self.wait_for(lambda: sum(q.pgid == other for q in procs.table().values()) == 2)
+        self.assertEqual([m.pid for m in self.members()], [p.pid])
+
+    def test_a_failing_look_is_repeated(self):
+        real, failures = procs._read_table, [OSError(35, "no more processes")] * 2
+
+        def flaky():
+            if failures:
+                raise failures.pop()
+            return real()
+
+        procs._read_table = flaky
+        self.addCleanup(setattr, procs, "_read_table", real)
+        self.assertIn(os.getpid(), procs.table())

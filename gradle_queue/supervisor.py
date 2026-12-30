@@ -4,6 +4,8 @@ It is detached from the agent that submitted the job and lives exactly as long a
 lock on the job's `alive` file, so everybody can see whether it still exists.
 """
 
+import contextlib
+import hashlib
 import os
 import re
 import signal
@@ -11,7 +13,7 @@ import subprocess
 import sys
 import time
 import traceback
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from . import metrics, procs
 from .budget import Run
@@ -44,23 +46,58 @@ _POLL = 0.2
 _WAKE_EVERY, _WAKE_SECONDS = 2.0, 0.1
 _LOOK_EVERY = 5  # ticks between two looks at the processes of the build
 
+# A service that never says it is up (`--quiet`, a script) is taken for up after this long. Builds that
+# take longer than this are rare, and a directory that stays taken for good is worse.
+_SERVICE_BUILD_SECONDS = float(os.environ.get("GRADLE_QUEUE_TEST_SERVICE_SECONDS", 15 * 60))
+_CLOSE_ATTEMPTS = 60
+
 # Options of Gradle that take their value from the next argument.
-_WITH_VALUE = {"-b", "-c", "-F", "-g", "-I", "-M", "-p", "-x", "--args", "--build-file", "--configuration",
-               "--console", "--exclude-task", "--gradle-user-home", "--include-build", "--init-script", "--max-workers",
-               "--priority", "--project-cache-dir", "--project-dir", "--settings-file", "--tests", "--warning-mode"}
+_WITH_VALUE = {"-b", "-c", "-D", "-F", "-g", "-I", "-M", "-P", "-p", "-x", "--args", "--build-file", "--configuration",
+               "--console", "--dependency-verification", "--exclude-task", "--gradle-user-home", "--include-build",
+               "--init-script", "--max-workers", "--priority", "--project-cache-dir", "--project-dir", "--project-prop",
+               "--settings-file", "--system-prop", "--tests", "--warning-mode", "--write-verification-metadata"}
+# Long options that take none.
+_FLAGS = {"--build-cache", "--configuration-cache", "--configure-on-demand", "--continue", "--continuous", "--daemon",
+          "--debug", "--debug-jvm", "--dry-run", "--export-keys", "--foreground", "--full-stacktrace", "--info",
+          "--offline", "--parallel", "--problems-report", "--profile", "--quiet", "--refresh-dependencies",
+          "--refresh-keys", "--rerun", "--rerun-tasks", "--scan", "--stacktrace", "--warn", "--watch-fs", "--write-locks"}
 
 
-def task_name(command: List[str]) -> Optional[str]:
-    """The last task on a Gradle command line, without its project path."""
-    name, skip = None, False
+def _takes_value(arg: str) -> Optional[bool]:
+    """Is the next argument the value of this one? None: an option of a task, so nobody knows."""
+    if arg in _WITH_VALUE:
+        return True
+    if not arg.startswith("--") or "=" in arg or arg in _FLAGS or arg.startswith("--no-"):
+        return False
+    return None
+
+
+def _task_names(command: List[str]) -> List[str]:
+    """The last task on a Gradle command line, without its project path. A word that may be the value of
+    an option comes with the task before it."""
+    names: List[str] = []
+    value: Optional[bool] = False
     for arg in command[1:]:
-        if skip:
-            skip = False
-        elif arg in _WITH_VALUE:
-            skip = True
-        elif re.fullmatch(r":?[A-Za-z][\w-]*(:[\w-]+)*", arg):
+        if value is not True and re.fullmatch(r":?[A-Za-z][\w-]*(:[\w-]+)*", arg):
             name = arg.rsplit(":", 1)[-1]
-    return name
+            names = [name] if value is False else [*names, name]
+            value = False
+        else:
+            value = False if value is True else _takes_value(arg)
+    return names
+
+
+def serving_pattern(command: List[str]) -> bytes:
+    """What a service prints when it is up: the header of its last task, or that a continuous build waits
+    for changes. Gradle takes `hR` for `hotRun`, and prints the whole name."""
+    headers = ("".join(re.escape(hump) + "[a-z0-9]*" for hump in re.findall(r"[A-Z]?[^A-Z]+|[A-Z]", name))
+               for name in _task_names(command))
+    return "|".join([r"^Waiting for changes to input files", *(rf"^> Task (?:\S*:)?{h}\s*$" for h in headers)]).encode()
+
+
+def kotlin_dir_name(dir: str) -> str:
+    """Readable, and different for every directory."""
+    return re.sub(r"\W+", "-", dir).strip("-")[-80:] + "-" + hashlib.sha256(os.fsencode(dir)).hexdigest()[:10]
 
 
 def job_environment(env: Dict[str, str], token: str, kotlin_dir: str, workers_max: int) -> Dict[str, str]:
@@ -71,6 +108,7 @@ def job_environment(env: Dict[str, str], token: str, kotlin_dir: str, workers_ma
     if not any(o.startswith("-Dorg.gradle.workers.max=") for o in options):
         options.append(f"-Dorg.gradle.workers.max={workers_max}")
     # GRADLE_QUEUE is the same for every job on purpose: Gradle's configuration cache depends on it.
+    env = {k: v for k, v in env.items() if k != procs.SUPERVISOR_ENV}
     return {**env, "GRADLE_OPTS": " ".join(options), "GRADLE_QUEUE": "1", "GRADLE_QUEUE_KOTLIN_DIR": kotlin_dir,
             procs.TOKEN_ENV: token}
 
@@ -86,6 +124,9 @@ class Supervisor:
         self.child: Optional[subprocess.Popen] = None
         self.stop_reason = ""  # why the job is to be cancelled
         self.known: List[procs.Proc] = []
+        self.group = 0  # the process group of the command
+        self.asleep = False  # its processes are stopped, or some of them
+        self.trouble = ""
         self.ran = 0.0  # seconds, without pauses
         self.log_at = 0
         # For the budget: how long all allowed builds ran side by side, and the load of that time.
@@ -94,6 +135,9 @@ class Supervisor:
     def main(self) -> None:
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, self._on_signal)
+        # Whoever ran gradleq may ignore or block these; the exit code of the build depends on the first.
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_SETMASK, ())
         self.job["supervisor"] = os.getpid()
         self.store.save(self.job)
         try:
@@ -118,7 +162,7 @@ class Supervisor:
 
     def _wait_for_turn(self) -> bool:
         while not self._asked_to_stop():
-            if self._decide() == START:
+            if self._guarded(self._decide) == START:
                 return True
             self._sleep(self.tick)
         return False
@@ -128,6 +172,20 @@ class Supervisor:
         while time.monotonic() < end and not self._asked_to_stop() and (self.child is None or self.child.poll() is None):
             time.sleep(_POLL)
 
+    def _guarded(self, step: Callable[[], Optional[str]]) -> Optional[str]:
+        """A full disk or a computer without a free process must not end a build: the next tick tries again."""
+        try:
+            return step()
+        except Exception:
+            self._complain(traceback.format_exc())
+            return None
+
+    def _complain(self, text: str) -> None:
+        if text != self.trouble:
+            self.trouble = text
+            with contextlib.suppress(OSError):
+                print(text, file=sys.stderr, flush=True)
+
     # Decisions
 
     def _decide(self) -> Optional[str]:
@@ -135,17 +193,18 @@ class Supervisor:
         try:
             self.config = self.store.config()
         except ConfigError as e:
-            print(f"keeping the previous configuration: {e}", file=sys.stderr, flush=True)
+            self._complain(f"keeping the previous configuration: {e}")
         with self.store.lock():
             self.store.reap(self.config)
             load = self.store.measure(self.config, every=self.tick / 2)
             jobs = [view(r) for r in self.store.active()]
             limits = self.store.limits(self.config)
-            action = next_action(jobs, load, limits)
+            held = self.store.held_dirs(jobs)
+            action = next_action(jobs, load, limits, held)
             verb = action[0] if action and action[1] == self.id else None
             if verb is None:
                 if self.job["state"] == QUEUED:
-                    self._save(waiting=why_waiting(view(self.job), jobs, load, limits))
+                    self._save(waiting=why_waiting(view(self.job), jobs, load, limits, held))
                 elif self.job["state"] == RUNNING:
                     self._note_load(len(builds(jobs, RUNNING)), load)
                 return None
@@ -154,15 +213,18 @@ class Supervisor:
             elif verb == PAUSE:
                 self._save(state=PAUSED, pauses=self.job["pauses"] + 1,
                            waiting=f"paused: the computer is at {load.peak if load else 0:.0f}%")
+                self.asleep = True
+                self._put_to_sleep()
             elif verb == RESUME:
                 self._save(state=RUNNING, waiting="")
             self.store.event()
             return verb
 
     def _save(self, **changes: object) -> None:
-        if any(self.job[k] != v for k, v in changes.items()):
-            self.job.update(changes)
-            self.store.save(self.job)
+        new = {**self.job, **changes}
+        if new != self.job:
+            self.store.save(new)
+            self.job = new
 
     def _note_load(self, running: int, load: Optional[Load]) -> None:
         budget = self.store.current_budget(self.config)["budget"]
@@ -175,7 +237,7 @@ class Supervisor:
     # The build
 
     def _run(self) -> None:
-        kotlin_dir = os.path.join(self.store.state, "kotlin", re.sub(r"\W+", "-", self.job["dir"]).strip("-")[-100:])
+        kotlin_dir = os.path.join(self.store.state, "kotlin", kotlin_dir_name(self.job["dir"]))
         os.makedirs(kotlin_dir, mode=0o700, exist_ok=True)
         env = job_environment(dict(os.environ), self.token, kotlin_dir, self.config.workers_max)
         try:
@@ -185,29 +247,28 @@ class Supervisor:
         except OSError as e:
             self._finish(FAILED, f"could not start {self.job['command'][0]}: {e.strerror}", NOT_FOUND)
             return
+        self.group = self.child.pid
+        self._guarded(self._look)  # at once: a crash from here on must not lose the build
         limit = self.job["limit_minutes"]
         if limit is None:
             limit = None if self.job["service"] else self.config.job_minutes
-        task = task_name(self.job["command"])
         ticks, last, woke = 0, metrics.clock(), 0.0
         while self.child.poll() is None and not self._asked_to_stop():
-            if ticks % _LOOK_EVERY == 0 and self.job["state"] == RUNNING:
-                self._look()
-            verb = self._decide()
-            if verb == PAUSE:
-                self._pause()
+            if ticks % _LOOK_EVERY == 0 and not self.asleep:
+                self._guarded(self._look)
+            was = self.job["state"]
+            self._guarded(self._decide)
+            if self.job["state"] == PAUSED and was != PAUSED:
                 woke = last
-            elif verb == RESUME:
-                self._remember(procs.resume(self.token, self.known, self.config.keep_processes))
-            if self.job["service"] and not self.job["serving"] and self._task_started(task):
-                self._save(serving=True)
+            if self.asleep and self.job["state"] == RUNNING:
+                self._guarded(self._wake_up)
+            if self.job["service"] and not self.job["serving"]:
+                self._guarded(self._note_serving)
             self._sleep(self.tick)
             ticks, now = ticks + 1, metrics.clock()
             if self.job["state"] == PAUSED and now - woke >= _WAKE_EVERY:
-                procs.send(self.known, signal.SIGCONT)
-                time.sleep(_WAKE_SECONDS)
-                self._pause()
                 woke = now
+                self._guarded(self._wake_for_a_moment)
             if self.job["state"] == RUNNING:
                 self.ran += now - last
             last = now
@@ -224,11 +285,23 @@ class Supervisor:
         else:
             self._finish(FAILED, f"exit code {code}", code)
 
-    def _pause(self) -> None:
-        self._remember(procs.pause(self.token, self.known, self.config.keep_processes))
+    def _put_to_sleep(self) -> None:
+        """Only with the lock held: a process of the build may be a gradleq that holds it itself, and a
+        stopped process never gives it back."""
+        self._remember(procs.pause(self.token, self.known, self.config.keep_processes, self.group))
+
+    def _wake_for_a_moment(self) -> None:
+        procs.send(self.known, signal.SIGCONT)
+        time.sleep(_WAKE_SECONDS)
+        with self.store.lock():
+            self._put_to_sleep()
+
+    def _wake_up(self) -> None:
+        self._remember(procs.resume(self.token, self.known, self.config.keep_processes, self.group))
+        self.asleep = False
 
     def _look(self) -> None:
-        self._remember(procs.members(self.token, self.known, self.config.keep_processes))
+        self._remember(procs.members(self.token, self.known, self.config.keep_processes, self.group))
 
     def _remember(self, found: List[procs.Proc]) -> None:
         """Written down, so that whoever closes the job after a crash finds the orphans too."""
@@ -236,23 +309,41 @@ class Supervisor:
             write_json(self.store.path(self.id, "procs.json"), procs.to_json(found))
         self.known = found
 
-    def _task_started(self, task: Optional[str]) -> bool:
-        """The task of a service prints its header, or a continuous build starts to wait for changes."""
+    def _note_serving(self) -> None:
         with open(self.store.path(self.id, "output.log"), "rb") as f:
             f.seek(self.log_at)
             text = f.read()
         self.log_at += text.rfind(b"\n") + 1
-        header = rb"|^> Task (?:\S*:)?" + re.escape(task.encode()) + rb"\s*$" if task else b""
-        return re.search(rb"^Waiting for changes to input files" + header, text, re.M) is not None
+        if self.ran > _SERVICE_BUILD_SECONDS or re.search(serving_pattern(self.job["command"]), text, re.M):
+            self._save(serving=True)
 
     def _finish(self, state: str, reason: str, exit_code: Optional[int]) -> None:
+        def close() -> str:
+            self._close(state, reason, exit_code)
+            return "closed"
+
+        for _ in range(_CLOSE_ATTEMPTS):
+            if self._guarded(close):
+                return
+            time.sleep(1)
+        # The next one who looks at the queue closes the job. Its processes end now.
+        if self.child is not None and self.child.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.group, signal.SIGKILL)
+
+    def _close(self, state: str, reason: str, exit_code: Optional[int]) -> None:
         if self.child is not None:
-            left = procs.stop(self.token, self.known, self.config.keep_processes, GRACE_SECONDS)
+            left = procs.stop(self.token, self.known, self.config.keep_processes, GRACE_SECONDS, self.group)
             if left:
-                print("could not stop", left, file=sys.stderr, flush=True)
-            self.child.wait()
+                reason = f"{reason}; could not stop {', '.join(f'{p.name} ({p.pid})' for p in left)}".lstrip("; ")
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.child.wait(timeout=5)
+            self.group = 0
         with self.store.lock():
+            self.store.close(self.job, state, reason, exit_code)
             if self.job["started"] and not self.job["service"]:
                 load = self.full_load / self.full_seconds if self.full_seconds else 0.0
-                self.store.record_run(self.config, Run(load, self.full_seconds, self.job["pauses"] > 0))
-            self.store.close(self.job, state, reason, exit_code)
+                try:
+                    self.store.record_run(self.config, Run(load, self.full_seconds, self.job["pauses"] > 0))
+                except OSError as e:
+                    self._complain(f"this run does not count for the budget: {e}")

@@ -67,12 +67,13 @@ builds  2 running, budget 2 (starting value)
 - When the command that waits in `run` is killed, its job is cancelled, like a Gradle that was started
   directly. A build that should outlive its caller goes through `submit`.
 - A script that calls Gradle is queued as a whole: `gradleq run -- tools/check.sh`. A `gradleq run`
-  inside a job runs directly.
+  inside a job is part of that job and runs directly, once the directory it builds in is free.
 - Exit codes of `run` and `wait`: the build's own; 130 cancelled; 127 the command could not be started; 1 the
   job was closed after a crash or at its time limit; 75 (`wait --timeout`) still running; 2 wrong usage.
 - `--limit MINUTES` changes the time limit of one build. Services have none.
 - The output of a job, its command line and its directory are kept for 7 days in `~/.gradle-queue`, readable
-  only by you. Its environment is never written down.
+  only by you, so keep secrets out of the command line. The environment is not written down (but for
+  `AGENTSROOM_AGENT_ID`, shown as the agent of the job).
 
 ## Configure
 

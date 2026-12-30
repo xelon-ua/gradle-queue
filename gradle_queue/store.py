@@ -5,23 +5,29 @@
     state/load.json        recent readings, and when the last event (start, end, pause, resume) was
     state/budget.json      how many builds may run side by side, and why
     state/active/<id>      an empty file per unfinished job
+    state/dirs/<hash>      locked while a job builds in a directory that is not its own
     state/jobs/<id>/       job.json, output.log, supervisor.log, procs.json,
                            alive (locked by the supervisor), client (locked by an attached `run`),
                            cancel (its presence asks the supervisor to stop)
 
-Locks are flock(2) locks: the kernel drops them when their holder dies, however it dies.
+Locks are flock(2) locks: the kernel drops them when their holder dies, however it dies. A holder that is
+stopped keeps them, so a build is paused only by whoever holds the global lock: it may be using gradleq.
 """
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
+import random
 import shutil
+import signal
+import sys
 import time
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional
 
 from . import budget, metrics, procs
-from .config import Config
+from .config import Config, ConfigError
 from .decide import FAILED, FINISHED, QUEUED, Job, Limits, Load
 
 Record = Dict[str, Any]
@@ -66,14 +72,23 @@ class Store:
     def __init__(self, home: Optional[str] = None):
         self.home = os.path.abspath(home or default_home())
         self.state = os.path.join(self.home, "state")
-        for d in (self.home, self.state, os.path.join(self.state, "active"), os.path.join(self.state, "jobs")):
+        for d in (self.home, self.state, *(os.path.join(self.state, n) for n in ("active", "jobs", "dirs"))):
             os.makedirs(d, mode=0o700, exist_ok=True)
         self._boot: Optional[str] = None
+        self._config: Optional[Config] = None
 
     # Files
 
     def config(self) -> Config:
-        return Config.load(os.path.join(self.home, "config.json"))
+        self._config = Config.load(os.path.join(self.home, "config.json"))
+        return self._config
+
+    def last_config(self) -> Optional[Config]:
+        """While somebody is editing the file: what it said before. None: this process never read it."""
+        try:
+            return self.config()
+        except ConfigError:
+            return self._config
 
     def path(self, id: int, name: str = "") -> str:
         return os.path.join(self.state, "jobs", f"{id:06d}", name)
@@ -84,11 +99,37 @@ class Store:
     @contextlib.contextmanager
     def lock(self) -> Iterator[None]:
         fd = os.open(self._state_path("lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        # Ctrl-Z has to wait: a stopped holder would hold up everybody.
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTSTP})
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            # Asked for again and again rather than waited for: a waiter that is stopped inside flock(2)
+            # could be handed the lock.
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(random.uniform(0.002, 0.012))
             yield
         finally:
             os.close(fd)
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    # Directories
+
+    def _dir_path(self, dir: str) -> str:
+        return os.path.join(self._state_path("dirs"), hashlib.sha256(os.fsencode(dir)).hexdigest()[:32])
+
+    def hold_dir(self, dir: str) -> Optional[int]:
+        """Lock a directory for a build inside another job; None when somebody builds there. Call with the
+        lock held."""
+        if any(r["dir"] == dir and r["state"] != QUEUED and not r["serving"] for r in self.active()):
+            return None
+        return take_lock(self._dir_path(dir))
+
+    def held_dirs(self, jobs: List[Job]) -> FrozenSet[str]:
+        """The directories queued jobs wait for that are locked like this."""
+        return frozenset(j.dir for j in jobs if j.state == QUEUED and is_locked(self._dir_path(j.dir)))
 
     # Jobs
 
@@ -143,7 +184,8 @@ class Store:
         self.save(record)
         with contextlib.suppress(FileNotFoundError):
             os.unlink(os.path.join(self._state_path("active"), str(record["id"])))
-        self.event()
+        if record["started"]:
+            self.event()
 
     def prune(self, keep_days: float) -> None:
         """Forget jobs that ended long ago. Call with the lock held."""
@@ -177,9 +219,12 @@ class Store:
 
     def event(self) -> None:
         """Something changed what the computer does: what was measured before no longer counts."""
-        data = self._load_data()
-        write_json(self._state_path("load.json"), {**data, "boot": self.boot(), "items": data.get("items", []),
-                                                   "event": metrics.clock()})
+        try:
+            data = self._load_data()
+            write_json(self._state_path("load.json"), {**data, "boot": self.boot(), "items": data.get("items", []),
+                                                       "event": metrics.clock()})
+        except OSError as e:  # a full disk must not keep a job from being closed
+            print(f"could not write down that the load has changed: {e}", file=sys.stderr, flush=True)
 
     def measure(self, config: Config, every: float) -> Optional[Load]:
         """Take a reading unless there is a fresh one, and average since the last event. Call with the

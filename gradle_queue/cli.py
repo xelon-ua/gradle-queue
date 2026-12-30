@@ -1,6 +1,8 @@
 """The gradleq command."""
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -115,7 +117,7 @@ def project_dir(cwd: str, command: List[str]) -> str:
             value = arg.split("=", 1)[1]
         if value and os.path.isdir(os.path.join(cwd, value)):
             start = os.path.join(cwd, value)
-    start = os.path.realpath(start)
+    start = _true_case(os.path.realpath(start))
     for marker in ("gradlew", "settings.gradle.kts", "settings.gradle"):
         d = start
         while True:
@@ -127,6 +129,33 @@ def project_dir(cwd: str, command: List[str]) -> str:
     return start
 
 
+def _true_case(path: str) -> str:
+    """macOS opens Shop as shop too, and that must not make it two directories."""
+    if sys.platform == "darwin":
+        with contextlib.suppress(OSError):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0])
+            finally:
+                os.close(fd)
+    return path
+
+
+def caller_environment() -> Dict[str, str]:
+    """The environment gradleq was called with. /usr/bin/python3 of macOS is a stub that adds the paths of
+    the macOS SDK to it, and a build for iOS would trip over them."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GRADLE_QUEUE") or k.startswith("GRADLE_QUEUE_TEST_")}
+    if sys.platform == "darwin":
+        sdk = env.get("SDKROOT", "")
+        for name, added in (("SDKROOT", sdk.endswith("/SDKs/MacOSX.sdk")),
+                            ("CPATH", env.get("CPATH") == "/usr/local/include"),
+                            ("LIBRARY_PATH", env.get("LIBRARY_PATH") == "/usr/local/lib"),
+                            ("MANPATH", bool(sdk) and env.get("MANPATH", "").startswith(sdk + "/"))):
+            if added:
+                env.pop(name, None)
+    return env
+
+
 class Submitted:
     def __init__(self, id: int, client: Optional[int]):
         self.id = id
@@ -134,9 +163,10 @@ class Submitted:
 
 
 def submit(store: Store, config: Config, args: argparse.Namespace, attached: bool) -> Submitted:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GRADLE_QUEUE")}
+    env = caller_environment()
     record = new_record(args.argv, args.cwd, project_dir(args.cwd, args.argv), args.service, attached, args.limit,
                         env.get("AGENTSROOM_AGENT_ID", ""), secrets.token_hex(16))
+    env[procs.SUPERVISOR_ENV] = record["token"]
     with store.lock():
         store.prune(config.keep_days)
         id = store.create(record)
@@ -185,14 +215,9 @@ def _run(args: argparse.Namespace) -> int:
     store = Store()
     config = store.config()
     token = os.environ.get(procs.TOKEN_ENV)
-    if token and any(r["token"] == token for r in store.active()):
-        # Already inside a job: this command is part of it, and waiting for its directory would never end.
-        os.chdir(args.cwd)
-        try:
-            os.execvp(args.argv[0], args.argv)
-        except OSError as e:
-            print(f"gradleq: could not start {args.argv[0]}: {e.strerror}", file=sys.stderr)
-            return 127
+    outer = next((r for r in store.active() if r["token"] == token), None) if token else None
+    if outer:
+        return _run_inside(store, outer, args)
     job = submit(store, config, args, attached=True)
 
     def interrupted(sig: int, frame: object) -> NoReturn:
@@ -210,6 +235,30 @@ def _run(args: argparse.Namespace) -> int:
     if record["state"] != SUCCEEDED:
         _say(f"job {job.id} {record['state']}: {record['reason']}")
     return exit_code(record)
+
+
+def _run_inside(store: Store, outer: Record, args: argparse.Namespace) -> int:
+    """A `gradleq run` inside a job is part of that job: waiting for a turn, or for the job's own
+    directory, would never end. Another directory has to be free, and is taken until the command ends."""
+    dir = project_dir(args.cwd, args.argv)
+    told = False
+    while dir != outer["dir"]:
+        with store.lock():
+            fd = store.hold_dir(dir)
+        if fd is not None:
+            os.set_inheritable(fd, True)  # the lock lives as long as the command
+            break
+        if not told:
+            _say(f"another build is running in {dir}, waiting for it")
+            told = True
+        time.sleep(0.5)
+    env = {**caller_environment(), **{k: v for k, v in os.environ.items() if k.startswith("GRADLE_QUEUE")}}
+    os.chdir(args.cwd)
+    try:
+        os.execvpe(args.argv[0], args.argv, env)
+    except OSError as e:
+        print(f"gradleq: could not start {args.argv[0]}: {e.strerror}", file=sys.stderr)
+        return 127
 
 
 def _say(text: str) -> None:
@@ -265,8 +314,14 @@ def follow(store: Store, id: int, tell: bool) -> Record:
 
 
 def _reap(store: Store) -> None:
-    with store.lock():
-        store.reap(store.config())
+    """Whatever goes wrong here must not end the wait: the caller may be a `run`, and its build with it."""
+    try:
+        config = store.last_config()
+        if config:
+            with store.lock():
+                store.reap(config)
+    except (OSError, subprocess.SubprocessError) as e:
+        _say(f"could not look for dead jobs: {e}")
 
 
 def _log(args: argparse.Namespace) -> int:

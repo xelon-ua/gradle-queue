@@ -128,3 +128,59 @@ class EndTest(QueueCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("pause_percent", r.stderr)
         self.configure()
+
+    def sleeping(self, seconds):
+        """Is there a `sleep` with this very argument?"""
+        return subprocess.run(["pgrep", "-f", f"^sleep {seconds}$"], stdout=subprocess.DEVNULL).returncode == 0
+
+    def test_a_script_of_system_programs_can_be_cancelled(self):
+        a = self.project("a")
+        first = self.submit(a, "/bin/sh", "-c", "sleep 61.371; sleep 61.372")
+        self.until(lambda: self.sleeping("61.371"), "the script")
+        began = time.monotonic()
+        self.gradleq("cancel", str(first), check=True)
+        self.assertLess(time.monotonic() - began, 8)
+        self.assertEqual(self.state(first), "cancelled")
+        self.assertFalse(self.sleeping("61.371") or self.sleeping("61.372"))
+
+    def test_what_a_script_of_system_programs_leaves_behind_is_stopped(self):
+        job = self.submit(self.project("a"), "/bin/sh", "-c", "sleep 61.373 & exit 0")
+        self.until_state(job, "succeeded")
+        self.assertFalse(self.sleeping("61.373"))
+
+    def test_a_script_of_system_programs_ends_with_its_supervisor(self):
+        a = self.project("a")
+        job = self.submit(a, "/bin/sh", "-c", "sleep 61.374; sleep 61.375")
+        self.until(lambda: self.sleeping("61.374"), "the script")
+        time.sleep(0.3)
+        os.kill(self.supervisor_pid(job), signal.SIGKILL)
+        after = self.submit(a, "./gradlew", "0")
+        self.until_state(after, "succeeded")
+        self.assertEqual(self.state(job), "failed")
+        self.assertFalse(self.sleeping("61.374") or self.sleeping("61.375"))
+
+    def test_a_mistake_in_the_configuration_does_not_end_a_build(self):
+        c = self.client(self.project("a"), "./gradlew", "5")
+        self.until_state(1, "running")
+        with open(os.path.join(self.home, "config.json"), "w") as f:
+            f.write("{ start_percent: 70")
+        out, err = c.communicate(timeout=30)
+        self.configure()
+        self.assertEqual(c.returncode, 0, out + err)
+
+    def test_a_build_survives_trouble_of_the_queue(self):
+        job = self.submit(self.project("a"), "./gradlew", "3")
+        self.until_state(job, "running")
+        load = os.path.join(self.home, "state", "load.json")
+        os.unlink(load)
+        os.mkdir(load)  # every reading fails now, like on a full disk
+        r = self.gradleq("wait", str(job), "--timeout", "15")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.events(), ["start a", "end a"])
+        os.rmdir(load)
+
+    def test_the_exit_code_when_the_caller_ignores_its_children(self):
+        p = subprocess.run([sys.executable, GRADLEQ, "run", "--", "./gradlew", "0", "7"], cwd=self.project("a"),
+                           env=self.env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+                           preexec_fn=lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN))
+        self.assertEqual(p.returncode, 7)

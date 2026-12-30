@@ -51,6 +51,24 @@ class PauseTest(QueueCase):
             time.sleep(0.13)
         self.assertGreater(asleep, 14)
 
+    def test_a_paused_build_that_uses_the_queue_does_not_block_it(self):
+        code = ("import sys, time; sys.path.insert(0, sys.argv[1])\n"
+                "from gradle_queue.store import Store\n"
+                "store = Store(sys.argv[2])\n"
+                "while True:\n"
+                "    with store.lock(): time.sleep(0.05)\n"
+                "    time.sleep(0.03)")
+        a = self.submit(self.project("a"), "./gradlew", "60")
+        b = self.submit(self.project("b"), sys.executable, "-c", code, ROOT, self.home)
+        self.until_state(b, "running")
+        for _ in range(3):
+            self.load(97)
+            self.until_state(b, "paused")
+            time.sleep(2.5)  # with one of its short wake-ups
+            self.load(10)
+            self.until_state(b, "running")
+        self.gradleq("cancel", str(a), str(b), check=True)
+
     def test_a_lone_build_is_never_paused(self):
         i = self.submit(self.project("a"), "./gradlew", "4")
         self.until_state(i, "running")

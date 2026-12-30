@@ -30,6 +30,16 @@ class WindowTest(unittest.TestCase):
         r = Readings("b", [reading(0, 0, 0), reading(19.4, 1, 1), reading(21.2, 2, 2)])
         self.assertGreaterEqual(r.window(now=21.3, since=0, seconds=20).span, 20)
 
+    def test_readings_taken_by_somebody_else_a_moment_ago_are_long_enough_too(self):
+        # Two supervisors in step: one always reads, the other always finds a reading that is 0.1 s old.
+        r = Readings("b", [reading(t * 0.21, t, t) for t in range(0, 30)])
+        self.assertGreaterEqual(r.window(now=29 * 0.21 + 0.12, since=0, seconds=2).span, 2)
+
+    def test_a_counter_of_linux_that_goes_back_is_not_a_wrap(self):
+        # proc(5): iowait may decrease.
+        r = Readings("b", [reading(0, 1000, 5000), reading(2, 1800, 4990)])
+        self.assertEqual(r.window(now=2, since=0, seconds=20).cpu, 100.0)
+
     def test_too_few_readings_give_no_load(self):
         self.assertIsNone(Readings("b", []).window(now=1, since=0, seconds=20))
         self.assertIsNone(Readings("b", [reading(1, 0, 0)]).window(now=1, since=0, seconds=20))

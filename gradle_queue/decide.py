@@ -4,7 +4,7 @@ Every supervisor computes the same answer from the same input, and only the supe
 that is named acts on it.
 """
 
-from typing import List, NamedTuple, Optional, Tuple
+from typing import FrozenSet, List, NamedTuple, Optional, Tuple
 
 QUEUED, RUNNING, PAUSED = "queued", "running", "paused"
 SUCCEEDED, FAILED, CANCELLED = "succeeded", "failed", "cancelled"
@@ -51,7 +51,9 @@ def builds(jobs: List[Job], state: str) -> List[Job]:
     return sorted((j for j in jobs if j.state == state and not j.serving), key=lambda j: (j.started, j.id))
 
 
-def next_action(jobs: List[Job], load: Optional[Load], limits: Limits) -> Optional[Tuple[str, int]]:
+def next_action(jobs: List[Job], load: Optional[Load], limits: Limits,
+                held: FrozenSet[str] = frozenset()) -> Optional[Tuple[str, int]]:
+    """`held`: directories in which a job builds besides its own."""
     running, paused = builds(jobs, RUNNING), builds(jobs, PAUSED)
     if paused and not running:
         return RESUME, paused[0].id
@@ -67,21 +69,24 @@ def next_action(jobs: List[Job], load: Optional[Load], limits: Limits) -> Option
         return RESUME, paused[0].id
     if len(running) >= limits.budget:
         return None
-    job = next_queued(jobs)
+    job = next_queued(jobs, held)
     return (START, job.id) if job else None
 
 
-def next_queued(jobs: List[Job]) -> Optional[Job]:
+def next_queued(jobs: List[Job], held: FrozenSet[str] = frozenset()) -> Optional[Job]:
     """The oldest queued job whose directory no build holds."""
-    busy = {j.dir for j in builds(jobs, RUNNING) + builds(jobs, PAUSED)}
+    busy = held | {j.dir for j in builds(jobs, RUNNING) + builds(jobs, PAUSED)}
     return min((j for j in jobs if j.state == QUEUED and j.dir not in busy), key=lambda j: j.id, default=None)
 
 
-def why_waiting(job: Job, jobs: List[Job], load: Optional[Load], limits: Limits) -> str:
+def why_waiting(job: Job, jobs: List[Job], load: Optional[Load], limits: Limits,
+                held: FrozenSet[str] = frozenset()) -> str:
     running, paused = builds(jobs, RUNNING), builds(jobs, PAUSED)
     for other in running + paused:
         if other.dir == job.dir:
             return f"job {other.id} is {other.state} in this directory"
+    if job.dir in held:
+        return "a job of another directory is building in this directory"
     if paused:
         return f"job {paused[0].id} is paused and goes first"
     if len(running) >= limits.budget:
@@ -93,5 +98,5 @@ def why_waiting(job: Job, jobs: List[Job], load: Optional[Load], limits: Limits)
         return f"the computer is busy: {what} {load.peak:.0f}%, starts at {limits.start_percent:.0f}% or less"
     if running and load.span < limits.settle_seconds:
         return "letting the build before it settle"
-    first = next_queued(jobs)
+    first = next_queued(jobs, held)
     return f"job {first.id} is ahead" if first and first.id != job.id else "about to start"

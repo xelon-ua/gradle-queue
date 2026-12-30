@@ -125,3 +125,23 @@ class StartTest(QueueCase):
         r = self.gradleq("run", "--", "./no-such-thing", cwd=self.tmp)
         self.assertEqual(r.returncode, 127)
         self.assertIn("no-such-thing", r.stderr)
+
+    def test_a_job_that_builds_elsewhere_too_waits_for_that_directory(self):
+        a, b = self.project("a"), self.project("b")
+        self.submit(b, "./gradlew", "2")
+        self.until(lambda: "start b" in self.events(), "the build in b")
+        outer = self.submit(a, sys.executable, GRADLEQ, "run", "-C", b, "--", "./gradlew", "2")
+        self.until_state(outer, "running")
+        self.until(lambda: self.events().count("start b") == 2, "the second build in b")
+        self.assertEqual(self.events(), ["start b", "end b", "start b"])
+        last = self.submit(b, "./gradlew", "0")
+        self.until(lambda: self.job(last)["waiting"], "a reason")
+        self.assertIn("in this directory", self.job(last)["waiting"])
+        self.until_state(last, "succeeded")
+        self.assertEqual(self.events(), ["start b", "end b"] * 3)
+
+    def test_a_service_that_never_says_so_counts_as_started_after_a_while(self):
+        a = self.project("a")
+        service = self.submit(a, sys.executable, "-c", "import time; time.sleep(60)", options=["--service"],
+                              GRADLE_QUEUE_TEST_SERVICE_SECONDS="1")
+        self.until(lambda: self.job(service)["serving"], "the service")

@@ -3,7 +3,7 @@
 import os
 import re
 import shutil
-from typing import List, NamedTuple, Optional
+from typing import IO, List, NamedTuple, Optional
 
 from .config import Config
 
@@ -12,7 +12,8 @@ LAUNCHER = os.path.join(os.path.dirname(HERE), "bin", "gradleq")
 
 MARK = "Managed by gradle-queue"
 BEGIN, END = "<!-- gradle-queue:begin (written by `gradleq setup --agents`) -->", "<!-- gradle-queue:end -->"
-_BLOCK = re.compile(r"\n*<!-- gradle-queue:begin.*?<!-- gradle-queue:end -->\n?", re.S)
+_BLOCK = re.compile(r"(?:\r?\n)*<!-- gradle-queue:begin(?:(?!<!-- gradle-queue:begin).)*?"
+                    r"<!-- gradle-queue:end -->(?:\r?\n)?", re.S)
 
 # The file each agent CLI reads in every session, if the CLI is there.
 AGENT_FILES = (("~/.claude", "CLAUDE.md"), ("~/.codex", "AGENTS.md"), ("~/.gemini", "GEMINI.md"))
@@ -41,7 +42,7 @@ class Change(NamedTuple):
                 os.unlink(new)
             os.symlink(self.link, new)
         else:
-            with open(new, "w", encoding="utf-8") as f:
+            with _open(new, "w") as f:
                 f.write(self.text or "")
             if os.path.exists(path):
                 shutil.copymode(path, new)
@@ -65,10 +66,10 @@ def plan(config: Config, agents: bool, bin_dir: str) -> List[Change]:
         block = f"{BEGIN}\n{_package_file('agents.md').strip()}\n{END}\n"
         for path in _agent_files():
             old = _read(path) or ""
-            if _BLOCK.search(old):
-                new = _BLOCK.sub(lambda m: ("\n\n" if m.start() else "") + block, old, count=1)
-            else:
-                new = (old.rstrip("\n") + "\n\n" if old.strip() else "") + block
+            if _broken(old):
+                raise SetupError(f"{path}: the block of gradle-queue is damaged, there must be one "
+                                 f"'<!-- gradle-queue:begin' and one '{END}' after it. Repair or delete it by hand")
+            new = _with_block(old, block)
             if new != old:
                 changes.append(Change(path, new))
     return changes
@@ -83,12 +84,33 @@ def plan_removal(bin_dir: str) -> List[Change]:
         changes.append(Change(guard))
     for path in _agent_files():
         old = _read(path) or ""
-        found = _BLOCK.search(old)
+        found = None if _broken(old) else _BLOCK.search(old)
         if found:
             before, after = old[:found.start()], old[found.end():]
-            new = before + ("\n" if before else "") + after
-            changes.append(Change(path, new if new.strip() else None))
+            new = before + (_line_end(old) if before else "") + after
+            # A link stays, to a file that is empty again.
+            changes.append(Change(path, new if new.strip() or os.path.islink(path) else None))
     return changes
+
+
+def _with_block(old: str, block: str) -> str:
+    """The text with the block in the place of an older one, or at its end."""
+    end = _line_end(old)
+    block = block.replace("\n", end)
+    found = _BLOCK.search(old)
+    if found:
+        return old[:found.start()] + (end * 2 if found.start() else "") + block + old[found.end():]
+    return (old.rstrip("\r\n") + end * 2 if old.strip() else "") + block
+
+
+def _line_end(text: str) -> str:
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def _broken(text: str) -> bool:
+    """A block without its end, or more than one: what is between two marks may be the user's text."""
+    blocks = len(_BLOCK.findall(text))
+    return blocks > 1 or not blocks == text.count("<!-- gradle-queue:begin") == text.count(END)
 
 
 def setup(config: Config, agents: bool, remove: bool, check: bool, bin_dir: str) -> List[str]:
@@ -106,6 +128,9 @@ def setup(config: Config, agents: bool, remove: bool, check: bool, bin_dir: str)
         else:
             done, would = ("linked", "link") if c.link else ("wrote", "write")
         lines.append(f"would {would} {c.path}" if check else f"{done} {c.path}")
+    if remove:
+        lines += [f"left alone {path}: the block of gradle-queue in it is damaged, delete it by hand"
+                  for path in _agent_files() if _broken(_read(path) or "")]
     return lines
 
 
@@ -137,9 +162,14 @@ def _package_file(name: str) -> str:
         return f.read()
 
 
+def _open(path: str, mode: str) -> IO[str]:
+    """For somebody else's text: its line ends and its bytes stay what they are, whatever they are."""
+    return open(path, mode, encoding="utf-8", errors="surrogateescape", newline="")
+
+
 def _read(path: str) -> Optional[str]:
     try:
-        with open(path, encoding="utf-8") as f:
+        with _open(path, "r") as f:
             return f.read()
     except FileNotFoundError:
         return None
