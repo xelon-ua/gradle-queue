@@ -1,3 +1,3 @@
 """One queue per computer for the Gradle builds of coding agents."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
