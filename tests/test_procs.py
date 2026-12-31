@@ -52,6 +52,15 @@ class ProcsTest(unittest.TestCase):
         self.wait_for(lambda: len(self.members()) == 2)
         self.assertIn(p.pid, [m.pid for m in self.members()])
 
+    def test_tells_the_program_and_its_arguments(self):
+        p = self.spawn(SLEEP, "one two", "ü", "")
+        self.wait_for(lambda: procs.arguments(p.pid)[3:] == ["one two", "ü", ""])
+        # Python may start itself once more under another path.
+        self.wait_for(lambda: procs.program(p.pid) == procs.program(os.getpid()) != "")
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        self.assertEqual((procs.arguments(gone.pid), procs.program(gone.pid)), ([], ""))
+
     def test_the_token_in_the_arguments_is_not_the_token_in_the_environment(self):
         p = self.spawn(SLEEP, f"{procs.TOKEN_ENV}={self.token}", token=False)
         self.wait_for(lambda: p.pid in procs.table())

@@ -285,11 +285,11 @@ def public(record: Record) -> Record:
 
 
 def new_record(command: List[str], cwd: str, dir: str, service: bool, attached: bool, limit_minutes: Optional[float],
-               owner: str, token: str) -> Record:
+               owner: str, token: str, silent_minutes: Optional[float] = None) -> Record:
     return {"id": 0, "state": QUEUED, "command": command, "cwd": cwd, "dir": dir, "service": service, "serving": False,
-            "attached": attached, "limit_minutes": limit_minutes, "owner": owner, "token": token,
-            "created": time.time(), "started": None, "finished": None, "waiting": "", "reason": "", "exit_code": None,
-            "pauses": 0, "supervisor": None}
+            "attached": attached, "limit_minutes": limit_minutes, "silent_minutes": silent_minutes,
+            "owner": owner, "token": token, "created": time.time(), "started": None, "finished": None,
+            "waiting": "", "reason": "", "exit_code": None, "pauses": 0, "supervisor": None}
 
 
 def write_json(path: str, data: Any) -> None:

@@ -14,7 +14,7 @@ import struct
 import subprocess
 import sys
 import time
-from typing import Dict, Iterable, List, NamedTuple, Optional, Set
+from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 from . import metrics
 
@@ -91,17 +91,31 @@ if sys.platform == "darwin":
     _libc = ctypes.CDLL(None, use_errno=True)
     _buffer = ctypes.create_string_buffer(1 << 20)  # KERN_ARGMAX
 
-    def environment(pid: int) -> List[bytes]:
-        """The environment a process was started with; empty when it cannot be read."""
+    def _started_with(pid: int) -> Tuple[List[bytes], List[bytes]]:
+        """The arguments and the environment."""
         mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
         size = ctypes.c_size_t(len(_buffer))
         if _libc.sysctl(mib, 3, _buffer, ctypes.byref(size), None, 0) != 0 or size.value < 4:
-            return []
+            return [], []
         # argc, the path of the program, padding, the arguments, the environment.
         raw = ctypes.string_at(_buffer, size.value)
         argc = struct.unpack_from("i", raw)[0]
         end = raw.find(b"\0", 4)
-        return raw[end:].lstrip(b"\0").split(b"\0")[argc:] if end > 0 else []
+        strings = raw[end:].lstrip(b"\0").split(b"\0") if end > 0 else []
+        return strings[:argc], strings[argc:]
+
+    def environment(pid: int) -> List[bytes]:
+        """The environment a process was started with; empty when it cannot be read."""
+        return _started_with(pid)[1]
+
+    def arguments(pid: int) -> List[str]:
+        """The command line of a process; empty when it cannot be read."""
+        return [os.fsdecode(a) for a in _started_with(pid)[0]]
+
+    def program(pid: int) -> str:
+        """The file a process runs; empty when it cannot be told."""
+        path = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+        return os.fsdecode(path.value) if _libc.proc_pidpath(pid, path, len(path)) > 0 else ""
 else:
     def environment(pid: int) -> List[bytes]:
         """The environment a process was started with; empty when it cannot be read."""
@@ -110,6 +124,21 @@ else:
                 return f.read().split(b"\0")
         except OSError:
             return []
+
+    def arguments(pid: int) -> List[str]:
+        """The command line of a process; empty when it cannot be read."""
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                return [os.fsdecode(a) for a in f.read().split(b"\0")[:-1]]
+        except OSError:
+            return []
+
+    def program(pid: int) -> str:
+        """The file a process runs; empty when it cannot be told."""
+        try:
+            return os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return ""
 
 
 def members(token: str, known: Iterable[Proc], keep: Iterable[str], group: int = 0) -> List[Proc]:

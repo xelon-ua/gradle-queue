@@ -13,5 +13,8 @@ same way: `gradleq run -- <script>`. This overrides a plain `./gradlew` in the d
 - One build runs per directory. A git worktree is a directory of its own.
 - A server, hot reload or `--continuous`: `gradleq submit --service -- ./gradlew :app:run`. Stop it with
   `gradleq cancel JOB`, not with `kill`.
+- A build that prints nothing for a while (10 minutes by default) counts as hung: it is stopped with exit code
+  124, and its log ends with thread dumps. For one that is quiet on purpose, or that writes its output to a
+  file: `gradleq run --silent-minutes 40 -- ...`, 0 for no limit.
 - A build can be paused while the computer is overloaded. When a test that measures time fails, look for
   pauses in `gradleq status JOB` before looking for a bug.

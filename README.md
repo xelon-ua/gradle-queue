@@ -13,6 +13,8 @@ With `gradle-queue` an agent runs `gradleq run -- ./gradlew test` instead of `./
 - **Overload pauses the build that started last** and resumes it when the load has fallen. A build that
   runs alone is never paused.
 - **The number of parallel builds is learned** from how your computer copes with them.
+- **A build that hangs is stopped.** After 10 minutes without a line of output its thread dumps go into the
+  log, and the next build gets its turn.
 - **A crash or a reboot never blocks the queue**, and cancelling a build leaves no process behind.
 - **Agents cannot forget it.** A Gradle init script stops a build that an agent starts past the queue and
   prints the right command. Builds from your IDE and your terminal are not touched.
@@ -69,9 +71,13 @@ builds  2 running, budget 2 (starting value)
   directly. A build that should outlive its caller goes through `submit`.
 - A script that calls Gradle is queued as a whole: `gradleq run -- tools/check.sh`. A `gradleq run`
   inside a job is part of that job and runs directly, once the directory it builds in is free.
-- Exit codes of `run` and `wait`: the build's own; 130 cancelled; 127 the command could not be started; 1 the
-  job was closed after a crash or at its time limit; 75 (`wait --timeout`) still running; 2 wrong usage.
+- Exit codes of `run` and `wait`: the build's own; 124 it printed nothing for too long; 130 cancelled; 127 the
+  command could not be started; 1 the job was closed after a crash or at its time limit; 75
+  (`wait --timeout`) still running; 2 wrong usage.
 - `--limit MINUTES` changes the time limit of one build. Services have none.
+- `--silent-minutes MINUTES` changes how long one build may print nothing, 0 turns the check off. It is for
+  builds that are quiet on purpose: a long test task without test logging, `--quiet`, or a script that sends the
+  output of Gradle to a file. A service is watched only while it is still building.
 - The output of a job, its command line and its directory are kept for 7 days in `~/.gradle-queue`, readable
   only by you, so keep secrets out of the command line. The environment is not written down (but for
   `AGENTSROOM_AGENT_ID`, shown as the agent of the job).
@@ -106,6 +112,7 @@ while the queue works:
 | `battery_max_running` | 1 | the most builds side by side on battery |
 | `workers_max` | 60% of the cores | `org.gradle.workers.max` of a build that does not set its own |
 | `job_minutes` | 120 | a build is stopped after this long, pauses not counted |
+| `silent_minutes` | 10 | a build that prints nothing for this long counts as hung and is stopped, pauses not counted; 0 turns it off |
 | `keep_days` | 7 | how long finished jobs are kept |
 | `agent_env` | `CLAUDECODE`, `AGENTSROOM_AGENT_ID`, `CODEX_THREAD_ID`, `GEMINI_CLI`, `CURSOR_AGENT` | a build with one of these variables was started by an agent; run `gradleq setup` after a change |
 | `keep_processes` | `adb` | programs shared by the whole computer, never paused or killed with a build |

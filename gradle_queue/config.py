@@ -27,6 +27,8 @@ class Config(NamedTuple):
     workers_max: int
     # A build that runs longer is stopped. Services have no limit.
     job_minutes: int
+    # A build that prints nothing for this long counts as hung and is stopped. 0: never.
+    silent_minutes: int
     keep_days: int
     # A process with one of these variables was started by an agent.
     agent_env: List[str]
@@ -48,6 +50,7 @@ class Config(NamedTuple):
             battery_max_running=1,
             workers_max=max(1, round(cores * 0.6)),
             job_minutes=120,
+            silent_minutes=10,
             keep_days=7,
             agent_env=["CLAUDECODE", "AGENTSROOM_AGENT_ID", "CODEX_THREAD_ID", "GEMINI_CLI", "CURSOR_AGENT"],
             keep_processes=["adb"],
@@ -93,7 +96,8 @@ def _check(path: str, key: str, value: object) -> None:
         ok = isinstance(value, list) and all(isinstance(v, str) and re.fullmatch(r"[\w.+-]+", v) for v in value)
         want = "a list of plain names"
     else:
-        ok, want = type(value) is int and value >= 1, "a whole number of at least 1"
+        least = 0 if key == "silent_minutes" else 1
+        ok, want = type(value) is int and value >= least, f"a whole number of at least {least}"
     if not ok:
         raise ConfigError(f"{path}: {key} must be {want}, got {json.dumps(value)}")
 

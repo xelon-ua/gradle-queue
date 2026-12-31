@@ -15,7 +15,7 @@ import time
 import traceback
 from typing import Callable, Dict, List, Optional
 
-from . import metrics, procs
+from . import jvms, metrics, procs
 from .budget import Run
 from .config import Config, ConfigError
 from .decide import (
@@ -33,11 +33,13 @@ from .decide import (
     next_action,
     why_waiting,
 )
-from .store import Store, is_locked, view, write_json
+from .store import Record, Store, is_locked, view, write_json
 
 GRACE_SECONDS = 10
 # The shell's code for a command that could not be started.
 NOT_FOUND = 127
+# The code of timeout(1), for a build that hangs.
+HUNG = 124
 
 _POLL = 0.2
 # Gradle keeps the locks of its shared caches until another build asks for them, and that build gives up
@@ -95,6 +97,12 @@ def serving_pattern(command: List[str]) -> bytes:
     return "|".join([r"^Waiting for changes to input files", *(rf"^> Task (?:\S*:)?{h}\s*$" for h in headers)]).encode()
 
 
+def silent_minutes(job: Record, config: Config) -> float:
+    """How long the job may print nothing. 0: for ever."""
+    own = job.get("silent_minutes")
+    return config.silent_minutes if own is None else own
+
+
 def kotlin_dir_name(dir: str) -> str:
     """Readable, and different for every directory."""
     return re.sub(r"\W+", "-", dir).strip("-")[-80:] + "-" + hashlib.sha256(os.fsencode(dir)).hexdigest()[:10]
@@ -129,6 +137,9 @@ class Supervisor:
         self.trouble = ""
         self.ran = 0.0  # seconds, without pauses
         self.log_at = 0
+        self.log_size = 0
+        self.silent = 0.0  # seconds since the output last grew, without pauses
+        self.builds = not self.job["service"]  # its output tells that it is still building
         # For the budget: how long all allowed builds ran side by side, and the load of that time.
         self.full_budget, self.full_seconds, self.full_load = 0, 0.0, 0.0
 
@@ -271,10 +282,20 @@ class Supervisor:
                 self._guarded(self._wake_for_a_moment)
             if self.job["state"] == RUNNING:
                 self.ran += now - last
+                self.silent += now - last
             last = now
+            if self._has_printed():
+                self.silent = 0.0
             if limit is not None and self.ran > limit * 60 and self.child.poll() is None:
                 self._finish(FAILED, f"stopped at its time limit of {limit:g} minutes", None)
                 return
+            hung = self._hung()
+            if hung and self.child.poll() is None:
+                self._guarded(self._dump)
+                # It may have been cancelled in the meantime, or have succeeded after all.
+                if self.child.poll() != 0 and not self._asked_to_stop():
+                    self._finish(FAILED, hung, HUNG)
+                    return
         code = self.child.poll()
         if code is None:
             self._finish(CANCELLED, self.stop_reason, None)
@@ -284,6 +305,33 @@ class Supervisor:
             self._finish(FAILED, f"ended by signal {-code}", 128 - code)
         else:
             self._finish(FAILED, f"exit code {code}", code)
+
+    def _has_printed(self) -> bool:
+        """Since the last call. When nobody can tell, yes: it must not end a build."""
+        try:
+            size = os.path.getsize(self.store.path(self.id, "output.log"))
+        except OSError:
+            return True
+        grown, self.log_size = size != self.log_size, size
+        return grown
+
+    def _hung(self) -> str:
+        """Why the build counts as hung; empty when it does not."""
+        limit = silent_minutes(self.job, self.config)
+        watched = self.builds and not self.job["serving"] and self.job["state"] == RUNNING and not self.asleep
+        return f"no output for {limit:g} minutes" if watched and 0 < limit * 60 < self.silent else ""
+
+    def _dump(self) -> None:
+        """Leave in the output what its JVMs are doing."""
+        def stop() -> bool:
+            return self.child is None or self.child.poll() is not None or self._asked_to_stop()
+
+        self._look()
+        with open(self.store.path(self.id, "output.log"), "ab") as log:
+            log.write(f"\ngradleq: {self._hung()}, so the build counts as hung and is stopped. When it is quiet on "
+                      "purpose: --silent-minutes MINUTES, 0 for no limit\n".encode())
+            log.flush()
+            jvms.dump(self.known, log, stop)
 
     def _put_to_sleep(self) -> None:
         """Only with the lock held: a process of the build may be a gradleq that holds it itself, and a
@@ -314,6 +362,10 @@ class Supervisor:
             f.seek(self.log_at)
             text = f.read()
         self.log_at += text.rfind(b"\n") + 1
+        # Without the headers of Gradle's tasks, or without a task to look for, nobody can tell a service that
+        # hangs from one that is up and has nothing to say.
+        if _task_names(self.job["command"]) and re.search(rb"^> Task ", text, re.M):
+            self.builds = True
         if self.ran > _SERVICE_BUILD_SECONDS or re.search(serving_pattern(self.job["command"]), text, re.M):
             self._save(serving=True)
 

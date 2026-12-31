@@ -31,6 +31,10 @@ class ConfigTest(unittest.TestCase):
         c = self.load({"start_percent": 60, "workers_max": 4})
         self.assertEqual((c.start_percent, c.workers_max, c.pause_percent), (60, 4, 90))
 
+    def test_the_watchdog_can_be_turned_off(self):
+        self.assertEqual(self.load().silent_minutes, 10)
+        self.assertEqual(self.load({"silent_minutes": 0}).silent_minutes, 0)
+
     def test_mistakes_are_named(self):
         for data, word in [
             ({"start_procent": 60}, "start_procent"),
@@ -39,6 +43,8 @@ class ConfigTest(unittest.TestCase):
             ({"start_percent": 95}, "pause_percent"),
             ({"budget_min": 3, "budget_max": 2}, "budget_max"),
             ({"budget_min": 0}, "budget_min"),
+            ({"silent_minutes": -1}, "silent_minutes"),
+            ({"job_minutes": 0}, "job_minutes"),
             ({"agent_env": "CLAUDECODE"}, "agent_env"),
             ({"agent_env": ["A'B"]}, "agent_env"),
             ("{", "config.json"),

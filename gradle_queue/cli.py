@@ -17,7 +17,7 @@ from . import __version__, install, procs
 from .config import Config, ConfigError
 from .decide import CANCELLED, FAILED, FINISHED, RUNNING, SUCCEEDED, Load, builds
 from .store import NoSuchJob, Record, Store, default_home, new_record, public, take_lock, view
-from .supervisor import GRACE_SECONDS, Supervisor
+from .supervisor import GRACE_SECONDS, Supervisor, silent_minutes
 from .watch import Watcher
 
 USAGE, STILL_RUNNING, INTERRUPTED = 2, 75, 130
@@ -79,6 +79,8 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--service", action="store_true", help="a task that never ends by itself; its directory is free "
                                                               "again once the task has started")
         p.add_argument("--limit", type=float, metavar="MINUTES", help="stop the build after this long, pauses not counted")
+        p.add_argument("--silent-minutes", type=float, metavar="MINUTES",
+                       help="stop the build as hung after this long without output, pauses not counted; 0: never")
         p.add_argument("-C", dest="cwd", default=".", metavar="DIR", help="run in this directory")
         p.add_argument("argv", nargs=argparse.REMAINDER, metavar="-- COMMAND", help="the command to run")
     p = command("status", _status, "what runs, what waits, and why")
@@ -169,7 +171,7 @@ class Submitted:
 def submit(store: Store, config: Config, args: argparse.Namespace, attached: bool) -> Submitted:
     env = caller_environment()
     record = new_record(args.argv, args.cwd, project_dir(args.cwd, args.argv), args.service, attached, args.limit,
-                        env.get("AGENTSROOM_AGENT_ID", ""), secrets.token_hex(16))
+                        env.get("AGENTSROOM_AGENT_ID", ""), secrets.token_hex(16), args.silent_minutes)
     env[procs.SUPERVISOR_ENV] = record["token"]
     with store.lock():
         store.prune(config.keep_days)
@@ -199,6 +201,8 @@ def _check_command(args: argparse.Namespace) -> Optional[str]:
         return f"there is no directory {args.cwd}"
     if args.limit is not None and args.limit <= 0:
         return "--limit must be above 0"
+    if args.silent_minutes is not None and args.silent_minutes < 0:
+        return "--silent-minutes must be at least 0"
     args.cwd = os.path.abspath(args.cwd)
     return None
 
@@ -221,7 +225,7 @@ def _run(args: argparse.Namespace) -> int:
     token = os.environ.get(procs.TOKEN_ENV)
     outer = next((r for r in store.active() if r["token"] == token), None) if token else None
     if outer:
-        return _run_inside(store, outer, args)
+        return _run_inside(store, config, outer, args)
     job = submit(store, config, args, attached=True)
 
     def interrupted(sig: int, frame: object) -> NoReturn:
@@ -241,20 +245,21 @@ def _run(args: argparse.Namespace) -> int:
     return exit_code(record)
 
 
-def _run_inside(store: Store, outer: Record, args: argparse.Namespace) -> int:
+def _run_inside(store: Store, config: Config, outer: Record, args: argparse.Namespace) -> int:
     """A `gradleq run` inside a job is part of that job: waiting for a turn, or for the job's own
     directory, would never end. Another directory has to be free, and is taken until the command ends."""
     dir = project_dir(args.cwd, args.argv)
-    told = False
+    # Said again and again: this waiting is part of the output of the job, and silence would pass for a hang.
+    every, said_at = min(_REMIND_SECONDS, silent_minutes(outer, config) * 60 / 3 or _REMIND_SECONDS), None
     while dir != outer["dir"]:
         with store.lock():
             fd = store.hold_dir(dir)
         if fd is not None:
             os.set_inheritable(fd, True)  # the lock lives as long as the command
             break
-        if not told:
+        if said_at is None or time.monotonic() - said_at >= every:
             _say(f"another build is running in {dir}, waiting for it")
-            told = True
+            said_at = time.monotonic()
         time.sleep(0.5)
     env = {**caller_environment(), **{k: v for k, v in os.environ.items() if k.startswith("GRADLE_QUEUE")}}
     os.chdir(args.cwd)

@@ -17,7 +17,7 @@ many builds may run side by side, and which one has to wait when the computer is
 - An overloaded computer pauses the build that started last and resumes it later. A build that runs
   alone is never paused.
 - The number of parallel builds (the budget) is learned from how the computer copes.
-- A crash or a reboot never leaves the queue blocked.
+- A crash or a reboot never leaves the queue blocked, and neither does a build that hangs.
 - It works the same for any agent CLI, and installs with nothing but Python 3.9 and git.
 
 ## Non-goals
@@ -137,6 +137,32 @@ waits for its turn like a build. When its task has started, it stops counting as
 is free again, it is not paused, and it has no time limit. Gradle's output tells when that is: the header of
 the last task on the command line, or that a continuous build waits for changes. A service that prints
 neither, because of `--quiet` for one, counts as started after 15 minutes.
+
+### Builds that hang
+
+A build can hang without another line of output. A typical case is a Kotlin daemon that is stuck in garbage
+collection after an `OutOfMemoryError`, while Gradle waits for it forever. So the supervisor watches the size of
+`output.log`. When it has not changed for `silent_minutes` (10; `--silent-minutes` for one job; 0 turns it off):
+
+1. Every JVM of the job is asked for a thread dump and a heap summary with `jcmd`, and the answers go into the
+   output. The `jcmd` next to the JVM's own `java` comes first, then the one in `JAVA_HOME`, then `PATH`.
+   Without any, the output says so.
+2. The build is stopped with all its processes, as `gradleq cancel` does.
+3. The job is `failed` with exit code 124, the code of `timeout`.
+
+- A stuck JVM may never answer. All JVMs are asked at once, each question has 30 seconds, and a JVM that did not
+  answer the first one is not asked the second. So the stop is held up for a minute at most. Cancelling the job
+  ends the wait at once.
+- Silence is measured like the running time of a build: neither a pause nor the sleep of the computer counts.
+- Only the job's own JVMs are touched. They are known (see [Processes of a build](#processes-of-a-build)), and
+  the Kotlin daemon is not shared with another directory.
+- A service is watched from the first header of a Gradle task until the header of its own task. When it prints
+  no headers, because of `--quiet` for one, nobody can tell a service that hangs from one that is up and has
+  nothing to say. It is left alone, and counts as started after 15 minutes as before.
+- A `gradleq run` inside a job that waits for another directory repeats what it waits for, often enough not to
+  pass for a hang.
+- Only what reaches `output.log` counts. A script that sends the output of Gradle to a file looks like a hang and
+  needs `--silent-minutes`.
 
 ### Crashes
 
