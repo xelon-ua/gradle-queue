@@ -32,7 +32,7 @@ from .decide import FAILED, FINISHED, QUEUED, Job, Limits, Load
 
 Record = Dict[str, Any]
 
-_BATTERY_SECONDS = 30
+BATTERY_SECONDS = 30
 
 
 class NoSuchJob(Exception):
@@ -241,10 +241,17 @@ class Store:
             at, battery = data.get("battery", [None, False])
             if config.fake_load:
                 at, battery = now, metrics.fake_battery(config.fake_load)
-            elif at is None or not 0 <= now - at < _BATTERY_SECONDS:
+            elif at is None or not 0 <= now - at < BATTERY_SECONDS:
                 at, battery = now, metrics.on_battery()
             write_json(self._state_path("load.json"), {**readings.to_json(), "event": event, "battery": [at, battery]})
         return readings.window(metrics.clock(), event, config.settle_seconds)
+
+    def readings(self) -> metrics.Readings:
+        return metrics.Readings.from_json(self._load_data(), self.boot(), metrics.clock())
+
+    def load_now(self, config: Config) -> Optional[Load]:
+        """The load the queue decides by, from the readings that are there. None: nobody takes any."""
+        return self.readings().window(metrics.clock(), self._load_data().get("event", 0.0), config.settle_seconds)
 
     def on_battery(self) -> bool:
         return bool(self._load_data().get("battery", [0, False])[1])
@@ -261,9 +268,9 @@ class Store:
         """Call with the lock held."""
         write_json(self._state_path("budget.json"), budget.record(self.current_budget(config), run, config))
 
-    def limits(self, config: Config) -> Limits:
+    def limits(self, config: Config, on_battery: Optional[bool] = None) -> Limits:
         most = self.current_budget(config)["budget"]
-        if self.on_battery():
+        if self.on_battery() if on_battery is None else on_battery:
             most = min(most, config.battery_max_running)
         return Limits(config.start_percent, config.pause_percent, most, config.settle_seconds)
 
@@ -271,6 +278,10 @@ class Store:
 def view(record: Record) -> Job:
     return Job(id=record["id"], dir=record["dir"], state=record["state"], started=record["started"] or 0.0,
                service=record["service"], serving=record["serving"])
+
+
+def public(record: Record) -> Record:
+    return {k: v for k, v in record.items() if k != "token"}
 
 
 def new_record(command: List[str], cwd: str, dir: str, service: bool, attached: bool, limit_minutes: Optional[float],

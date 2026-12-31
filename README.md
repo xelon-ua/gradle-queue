@@ -50,6 +50,7 @@ gradleq status [JOB]                   the load, the budget, the jobs and what t
 gradleq log JOB [-f]                   the output
 gradleq wait JOB [--timeout SECONDS]   exit with the job's code, or 75 when it still runs
 gradleq cancel JOB...                  a queued job or a running one, with all its processes
+gradleq watch [--every SECONDS]        all of it as a line of JSON every 2 seconds, for a user interface
 ```
 
 ```
@@ -74,6 +75,17 @@ builds  2 running, budget 2 (starting value)
 - The output of a job, its command line and its directory are kept for 7 days in `~/.gradle-queue`, readable
   only by you, so keep secrets out of the command line. The environment is not written down (but for
   `AGENTSROOM_AGENT_ID`, shown as the agent of the job).
+
+## Watch it from the menu bar
+
+[gradle-queue-bar](https://github.com/xelon-ua/gradle-queue-bar) is a macOS app that shows the queue in the
+menu bar: the load of the last minutes, the budget, what runs, what waits and why, the output of a job, and a
+button to cancel it. It is a project of its own; the queue works the same without it.
+
+Something else can be built on `gradleq watch`, on Linux too. It prints the whole queue as one JSON object per
+line until its reader is gone. It writes nothing and does not take the lock of the queue, so watching never
+gets in the way of a build, and with 20 jobs it takes 0.1 to 0.3% of a core. The fields are in
+[docs/design.md](docs/design.md#watching).
 
 ## Configure
 

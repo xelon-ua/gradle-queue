@@ -62,10 +62,16 @@ class Readings:
         if len(items) < 2:
             return None
         first, last = items[0], items[-1]
-        busy, idle = _delta(first.busy, last.busy), _delta(first.idle, last.idle)
-        if busy + idle <= 0:
+        cpu = between(first, last)
+        if cpu is None:
             return None
-        return Load(cpu=100.0 * busy / (busy + idle), mem=sum(r.mem for r in items) / len(items), span=last.t - first.t)
+        return Load(cpu=cpu, mem=sum(r.mem for r in items) / len(items), span=last.t - first.t)
+
+
+def between(first: Reading, last: Reading) -> Optional[float]:
+    """CPU use between two readings, in percent."""
+    busy, idle = _delta(first.busy, last.busy), _delta(first.idle, last.idle)
+    return 100.0 * busy / (busy + idle) if busy + idle > 0 else None
 
 
 def _delta(a: float, b: float) -> float:

@@ -149,6 +149,31 @@ A build that runs longer than `job_minutes` (120, pauses not counted) is stopped
 Readings use a clock that stands still while the computer sleeps, so sleep counts neither as load nor as
 running time.
 
+### Watching
+
+`gradleq watch` is what a user interface reads, such as
+[gradle-queue-bar](https://github.com/xelon-ua/gradle-queue-bar). It is one process that prints a line of JSON
+every `--every` seconds (2; from 0.5 to 60) and ends when nobody reads it any more. Asking `gradleq status`
+as often would start Python each time and take the lock.
+
+It only reads. Supervisors take readings of the load while there are jobs; without any, `watch` takes its own
+and keeps them to itself. A job whose supervisor has died is shown as `lost`, and closed by the next `gradleq`
+that works with the queue.
+
+| Field | |
+|---|---|
+| `version` | 1; goes up when a field changes its meaning or goes away |
+| `time` | when the line was made, in seconds since 1970, like all times here |
+| `load` | `cpu` and `mem` in percent, averaged the way decisions are made; `null` before the second reading |
+| `readings` | `[time, cpu, mem]` since the line before; the first line brings what the queue has, up to a minute |
+| `limits` | `start_percent`, `pause_percent`, `settle_seconds`, and `budget`: how many builds may run now |
+| `budget` | `budget`: what was learned, and `why` it changed last |
+| `on_battery` | then `limits.budget` is lowered |
+| `jobs` | the unfinished ones: the fields of `gradleq status JOB --json`, `output` (the path of the log), `lost` |
+| `finished` | the last 20, newest first, with `output` |
+
+The history of the load is up to the reader.
+
 ### Keeping agents in the queue
 
 An init script in `~/.gradle/init.d` runs at the start of every Gradle build of the user. When the build

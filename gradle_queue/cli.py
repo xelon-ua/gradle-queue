@@ -16,8 +16,9 @@ from typing import Any, Dict, List, NoReturn, Optional
 from . import __version__, install, procs
 from .config import Config, ConfigError
 from .decide import CANCELLED, FAILED, FINISHED, RUNNING, SUCCEEDED, Load, builds
-from .store import NoSuchJob, Record, Store, default_home, new_record, take_lock, view
+from .store import NoSuchJob, Record, Store, default_home, new_record, public, take_lock, view
 from .supervisor import GRACE_SECONDS, Supervisor
+from .watch import Watcher
 
 USAGE, STILL_RUNNING, INTERRUPTED = 2, 75, 130
 
@@ -34,6 +35,7 @@ One queue per computer for Gradle builds.
   gradleq log JOB [-f]                   the output
   gradleq wait JOB [--timeout SECONDS]   exit with the job's code, or 75 when it still runs
   gradleq cancel JOB...                  a queued job or a running one, with all its processes
+  gradleq watch [--every SECONDS]        all of it as a line of JSON every 2 seconds, for a user interface
   gradleq setup [--agents] [--check]     install the command, the guard and the agents' instructions
 
 One build runs per directory, a git worktree being a directory of its own. When the command that waits
@@ -83,6 +85,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("job", nargs="?", type=int)
     p.add_argument("--all", action="store_true", help="with the last 20 finished jobs")
     p.add_argument("--json", action="store_true")
+    p = command("watch", _watch, "the whole queue as a line of JSON, again and again; changes nothing")
+    p.add_argument("--every", type=float, default=2.0, metavar="SECONDS", help="between two lines (default: 2)")
     p = command("log", _log, "the output of a job")
     p.add_argument("job", type=int)
     p.add_argument("-f", "--follow", action="store_true", help="until the job ends")
@@ -391,10 +395,6 @@ def _setup(args: argparse.Namespace) -> int:
 
 # Status
 
-def _public(record: Record) -> Dict[str, Any]:
-    return {k: v for k, v in record.items() if k != "token"}
-
-
 def _status(args: argparse.Namespace) -> int:
     store = Store()
     config = store.config()
@@ -404,7 +404,7 @@ def _status(args: argparse.Namespace) -> int:
     if args.job is not None:
         record = store.load(args.job)
         if args.json:
-            print(json.dumps(_public(record), ensure_ascii=False, indent=2))
+            print(json.dumps(public(record), ensure_ascii=False, indent=2))
         else:
             _print_job(store, record)
         return 0
@@ -417,8 +417,8 @@ def _status(args: argparse.Namespace) -> int:
     finished = store.finished(20) if args.all else []
     if args.json:
         print(json.dumps({"load": load._asdict() if load else None, "budget": budget, "limits": limits._asdict(),
-                          "on_battery": store.on_battery(), "jobs": [_public(r) for r in jobs],
-                          "finished": [_public(r) for r in finished]}, ensure_ascii=False, indent=2))
+                          "on_battery": store.on_battery(), "jobs": [public(r) for r in jobs],
+                          "finished": [public(r) for r in finished]}, ensure_ascii=False, indent=2))
         return 0
     running = len(builds([view(r) for r in jobs], RUNNING))
     print(f"load    {_load(load)}; builds start at {limits.start_percent}% or less, "
@@ -427,6 +427,24 @@ def _status(args: argparse.Namespace) -> int:
           + (f", {limits.budget} on battery" if store.on_battery() else ""))
     _print_table(jobs + finished)
     return 0
+
+
+def _watch(args: argparse.Namespace) -> int:
+    if not 0.5 <= args.every <= 60:
+        return _error("--every must be between 0.5 and 60 seconds")
+    watcher = Watcher(Store(), args.every)
+    trouble = ""
+    while True:
+        try:
+            line = json.dumps(watcher.snapshot(), ensure_ascii=False)
+        except (OSError, subprocess.SubprocessError) as e:  # the next look may work again
+            if str(e) != trouble:
+                trouble = str(e)
+                _say(f"could not read the queue: {e}")
+        else:
+            trouble = ""
+            print(line, flush=True)
+        time.sleep(args.every)
 
 
 def _load(load: Optional[Load]) -> str:
